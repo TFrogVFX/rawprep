@@ -63,7 +63,7 @@ except Exception:
 # ----------------------------------------------------------------------------
 
 APP_NAME = "RawPrep"
-APP_VERSION = "3.1.0"
+APP_VERSION = "3.2.0"
 APP_TAGLINE = "Raws → edit-ready videos  ·  pick the audio you need, or split dialogue, effects and music with AI"
 ORG_NAME = "tfrog"
 SETTINGS_APP = "RawPrep"
@@ -215,6 +215,15 @@ HELP = {
                              "{ch} channels, e.g. C · {stems} e.g. dialog-effect, orig. "
                              "Single rows can be renamed by double-clicking the OUTPUT column."),
     "skip": ("Skip existing", "Files that already exist in the output folder are not created again."),
+    "extra": ("More audio", "Puts more audio tracks into each file, e.g. the German and English dub next to the "
+                            "Japanese track: pick languages or “All other languages”. They come after the main "
+                            "track (with its AI / channel settings), as they are on the source. Per row: click the "
+                            "MORE AUDIO cell."),
+    "extra_col": ("More audio", "Other audio tracks of this source that also go into the file. Click to choose "
+                                "for this row."),
+    "extra_same_ch": ("Same channels", "If the main track uses only some channels (e.g. just C for the dialogue) and "
+                                       "another language track has the same layout, it gets the same channels. "
+                                       "Otherwise the other languages are taken complete."),
     "repair": ("Repair", "Checks the app file, the Python packages, FFmpeg, the AI models and the settings, "
                          "fixes what it can and cleans up leftovers. Your files and settings stay."),
     "keep": ("Keep stems", "Saves all three stems as WAV (_stems folder). Exporting another combination later "

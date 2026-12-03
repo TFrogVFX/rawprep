@@ -11,7 +11,7 @@ param([switch]$Exe, [switch]$Gui,
 
 $ErrorActionPreference = 'Continue'
 $AppName = 'RawPrep'
-$AppVersion = '3.1.0'
+$AppVersion = '3.2.0'
 $AppDir  = Join-Path $env:LOCALAPPDATA 'tfrog_rawprep'
 $Script  = 'tfrog_rawprep.pyw'
 $OldDirs = @((Join-Path $env:LOCALAPPDATA 'tfrog_stemmov'))          # MOV Maker / StemMOV

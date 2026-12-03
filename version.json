@@ -1,8 +1,8 @@
 {
-  "version": "3.1.0",
+  "version": "3.2.0",
   "file": "tfrog_rawprep.pyw",
-  "sha256": "3189e198b196c92fadb1c778aa38b96b2589de0ceb34a0366106d0f6c50dc819",
-  "notes": "3.1.0: Repair (Settings), format presets incl. MP4 and AMVerge (keyframes at scene cuts), Advanced tab with all video and audio settings",
+  "sha256": "2b3c371756860d627ef3bc4d410bc7d1d0a2ea98daa37dae36f309a551a019bb",
+  "notes": "3.2.0: More audio - other languages of a Blu-ray / video as extra audio tracks in the same file (for the whole list or per row)",
   "pip": [
     "numpy",
     "soundfile",
@@ -12,5 +12,5 @@
   "extra": [
     "icon.ico"
   ],
-  "setup_sha256": "442227e01dee80c5c82cae5a81411a4e161b9ebb48ff64ffcef255ab27f7b884"
+  "setup_sha256": "d9caa1a31c160c70ab8f7853299cc06d475a917a68d6e6a72e6fc9d07ea02616"
 }

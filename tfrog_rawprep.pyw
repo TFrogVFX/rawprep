@@ -63,7 +63,7 @@ except Exception:
 # ----------------------------------------------------------------------------
 
 APP_NAME = "RawPrep"
-APP_VERSION = "3.1.0"
+APP_VERSION = "3.2.0"
 APP_TAGLINE = "Raws → edit-ready videos  ·  pick the audio you need, or split dialogue, effects and music with AI"
 ORG_NAME = "tfrog"
 SETTINGS_APP = "RawPrep"
@@ -215,6 +215,15 @@ HELP = {
                              "{ch} channels, e.g. C · {stems} e.g. dialog-effect, orig. "
                              "Single rows can be renamed by double-clicking the OUTPUT column."),
     "skip": ("Skip existing", "Files that already exist in the output folder are not created again."),
+    "extra": ("More audio", "Puts more audio tracks into each file, e.g. the German and English dub next to the "
+                            "Japanese track: pick languages or “All other languages”. They come after the main "
+                            "track (with its AI / channel settings), as they are on the source. Per row: click the "
+                            "MORE AUDIO cell."),
+    "extra_col": ("More audio", "Other audio tracks of this source that also go into the file. Click to choose "
+                                "for this row."),
+    "extra_same_ch": ("Same channels", "If the main track uses only some channels (e.g. just C for the dialogue) and "
+                                       "another language track has the same layout, it gets the same channels. "
+                                       "Otherwise the other languages are taken complete."),
     "repair": ("Repair", "Checks the app file, the Python packages, FFmpeg, the AI models and the settings, "
                          "fixes what it can and cleans up leftovers. Your files and settings stay."),
     "keep": ("Keep stems", "Saves all three stems as WAV (_stems folder). Exporting another combination later "
@@ -1725,40 +1734,61 @@ class Worker(QtCore.QThread):
                  + (f"  · Channels: {chdesc}" if chdesc else ""))
 
         fmt = o["fmt"]
+        loud = loudness_filter(fmt)
+        tracks = []
         if passthrough:
             self.sig_status.emit(row, "Exporting …", "run")
             out_ch = fmt["channels"] or (None if job["all_ch"] else 2)
             title = f"Original ({chdesc})" if chdesc else "Original"
-            af = join_filters(align_filter(info["audio"][a], info["vstart"]), afilter, loudness_filter(fmt))
-            self.mux(job, [], [title], out_path, lang, audio_map=f"0:a:{a}", base=0.0,
-                     audio_filter=af, out_channels=out_ch)
-            if fmt["wav"]:
-                self.write_wavs(job, [], [title], out_path, audio_map=f"0:a:{a}", audio_filter=af, out_channels=out_ch)
-            return "ok"
-
-        paths = self.get_stems(job, stems, workdir, afilter, chdesc)
-
-        if o["separate_tracks"]:
-            audio_inputs = [paths[s] for s in stems]
-            titles = [STEM_LABEL[s] for s in stems]
-        elif len(stems) == 1:
-            audio_inputs = [paths[stems[0]]]
-            titles = [STEM_LABEL[stems[0]]]
+            af = join_filters(align_filter(info["audio"][a], info["vstart"]), afilter, loud)
+            tracks.append({"src": "map", "val": f"0:a:{a}", "filter": af, "title": title, "lang": lang, "ch": out_ch})
+            base = 0.0
         else:
-            self.sig_status.emit(row, "Mixing …", "run")
-            audio_inputs = [mix_wavs([paths[s] for s in stems], workdir / "mix.wav", self.log)]
-            titles = [" + ".join(STEM_LABEL[s] for s in stems)]
-
+            paths = self.get_stems(job, stems, workdir, afilter, chdesc)
+            if o["separate_tracks"]:
+                inputs = [(paths[s_], STEM_LABEL[s_]) for s_ in stems]
+            elif len(stems) == 1:
+                inputs = [(paths[stems[0]], STEM_LABEL[stems[0]])]
+            else:
+                self.sig_status.emit(row, "Mixing …", "run")
+                inputs = [(mix_wavs([paths[s_] for s_ in stems], workdir / "mix.wav", self.log),
+                           " + ".join(STEM_LABEL[s_] for s_ in stems))]
+            one = len(inputs) == 1
+            if loud and not one:
+                self.log("  Loudness: not used for separate stem tracks (each stem keeps its level)")
+            for path, title in inputs:
+                tracks.append({"src": "file", "val": path, "filter": loud if one else None, "title": title,
+                               "lang": lang, "ch": fmt["channels"] or 2})
+            base = 0.85
+        tracks += self.extra_tracks(job, loud)
         self.sig_status.emit(row, f"Exporting {fmt['container'].upper()} …", "run")
-        loud = loudness_filter(fmt) if len(audio_inputs) == 1 else ""
-        if fmt["loudness"] and len(audio_inputs) > 1:
-            self.log("  Loudness: not used for separate tracks (each stem keeps its level)")
-        self.mux(job, audio_inputs, titles, out_path, lang, base=0.85, out_channels=fmt["channels"] or 2,
-                 audio_filter=loud or None)
+        self.mux(job, tracks, out_path, base=base)
         if fmt["wav"]:
-            self.write_wavs(job, audio_inputs, titles, out_path, audio_filter=loud or None,
-                            out_channels=fmt["channels"] or 2)
+            self.write_wavs(job, tracks, out_path)
         return "ok"
+
+    def extra_tracks(self, job, loud):
+        """More audio tracks (other languages of the source) - as they are, or with the same channels as the
+        main track when they have the same layout."""
+        o = self.opts
+        info = job["info"]
+        fmt = o["fmt"]
+        out = []
+        for x in job.get("extras") or []:
+            if x == job["audio"] or not (0 <= x < len(info["audio"])):
+                continue
+            t = info["audio"][x]
+            pan, desc = None, ""
+            if o.get("extra_same_ch", True) and not job["all_ch"] and list(t["names"]) == list(job["ch_names"]):
+                pan = pan_filter(t["names"], job["channels"])
+                desc = ch_tag(t["names"], job["channels"])
+            name = LANG_NAMES.get(t["lang"], t["lang"])
+            title = name + (f" ({desc})" if desc else "") + (f" – {t['title']}" if t.get("title") else "")
+            ch = fmt["channels"] or (2 if pan else None)
+            out.append({"src": "map", "val": f"0:a:{x}", "title": title, "lang": t["lang"], "ch": ch,
+                        "filter": join_filters(align_filter(t, info["vstart"]), pan, loud)})
+            self.log(f"  + audio track {x + 1}: {name}" + (f" · channels {desc}" if desc else "") + f" [{audio_label(t)}]")
+        return out
 
     def get_stems(self, job, needed, workdir, afilter=None, chdesc=""):
         o = self.opts
@@ -1810,8 +1840,8 @@ class Worker(QtCore.QThread):
         self.prog(0.85, force=True)
         return paths
 
-    def mux(self, job, audio_inputs, titles, out_path, lang, audio_map=None, base=0.85,
-            audio_filter=None, out_channels=2):
+    def mux(self, job, tracks, out_path, base=0.85):
+        """tracks: [{'src': 'map' | 'file', 'val': '0:a:N' | wav path, 'filter', 'title', 'lang', 'ch'}]"""
         o = self.opts
         info = job["info"]
         src = job["src"]
@@ -1820,14 +1850,12 @@ class Worker(QtCore.QThread):
         if abs(info["vstart"]) > 0.0005:
             args += ["-itsoffset", f"{-info['vstart']:.6f}"]
         args += inp(src)
-        for p in audio_inputs:
+        files = [t["val"] for t in tracks if t["src"] == "file"]
+        for p in files:
             args += ["-i", p]
         args += ["-map", "0:v:0"]
-        if audio_map:
-            args += ["-map", audio_map]
-        else:
-            for k in range(len(audio_inputs)):
-                args += ["-map", f"{k + 1}:a:0"]
+        for t in tracks:
+            args += ["-map", t["val"] if t["src"] == "map" else f"{files.index(t['val']) + 1}:a:0"]
 
         fmt = o["fmt"]
         cuts = None
@@ -1849,15 +1877,15 @@ class Worker(QtCore.QThread):
         vpos = len(args)
         args += vargs
         track_sr = info["audio"][job["audio"]]["sr"]
-        if audio_filter:
-            args += ["-af", audio_filter]
         args += audio_codec_args(fmt) + ["-ar", out_samplerate(fmt, track_sr)]
-        if out_channels:
-            args += ["-ac", out_channels]
-        for k, t in enumerate(titles):
+        for k, t in enumerate(tracks):
+            if t.get("filter"):
+                args += [f"-filter:a:{k}", t["filter"]]
+            if t.get("ch"):
+                args += [f"-ac:a:{k}", t["ch"]]
             # MOV stores track names as handler_name, MKV / MP4 as title
-            args += [f"-metadata:s:a:{k}", f"handler_name={t}", f"-metadata:s:a:{k}", f"title={t}",
-                     f"-metadata:s:a:{k}", f"language={lang}"]
+            args += [f"-metadata:s:a:{k}", f"handler_name={t['title']}", f"-metadata:s:a:{k}", f"title={t['title']}",
+                     f"-metadata:s:a:{k}", f"language={t['lang']}"]
         if fmt["subs"] and fmt["container"] == "mkv":
             args += ["-map", "0:s?", "-c:s", "copy"]
         ext = fmt["container"]
@@ -1886,25 +1914,29 @@ class Worker(QtCore.QThread):
                 except OSError:
                     pass
 
-    def write_wavs(self, job, audio_inputs, titles, out_path, audio_map=None, audio_filter=None, out_channels=2):
-        """Audio as WAV file(s) next to the video (Advanced -> Extras)."""
+    def write_wavs(self, job, tracks, out_path):
+        """The audio tracks as WAV files next to the video (Advanced -> Extras)."""
         fmt = self.opts["fmt"]
         info = job["info"]
         sr = out_samplerate(dict(fmt, acodec="pcm16"), info["audio"][job["audio"]]["sr"])
         codec = "pcm_s24le" if fmt["acodec"] == "pcm24" else "pcm_s16le"
-        sources = [("map", audio_map)] if audio_map else [("file", p) for p in audio_inputs]
-        for k, (kind, val) in enumerate(sources):
-            name = out_path.stem + (f"_{safe_filename(titles[k])}" if len(sources) > 1 else "") + ".wav"
-            dst = out_path.with_name(name)
-            if kind == "map":
-                args = [*inp(job["src"]), "-map", val]
+        used = set()
+        for t in tracks:
+            suffix = f"_{safe_filename(t['title'])}" if len(tracks) > 1 else ""
+            name = out_path.stem + suffix
+            while name.lower() in used:
+                name += "_2"
+            used.add(name.lower())
+            dst = out_path.with_name(name + ".wav")
+            if t["src"] == "map":
+                args = [*inp(job["src"]), "-map", t["val"]]
             else:
-                args = ["-i", val, "-map", "0:a:0"]
-            if audio_filter:
-                args += ["-af", audio_filter]
+                args = ["-i", t["val"], "-map", "0:a:0"]
+            if t.get("filter"):
+                args += ["-af", t["filter"]]
             args += ["-vn", "-c:a", codec, "-ar", sr]
-            if out_channels:
-                args += ["-ac", out_channels]
+            if t.get("ch"):
+                args += ["-ac", t["ch"]]
             args += ["-rf64", "auto", dst]
             run_ffmpeg(args, info["duration"], None, self.cancel_event)
             self.log(f"  + {dst.name}")
@@ -4878,7 +4910,7 @@ def migrate_settings(s):
 
 
 class MainWindow(QtWidgets.QMainWindow):
-    C_FILE, C_LEN, C_AUDIO, C_CH, C_OUT, C_STATUS = range(6)
+    C_FILE, C_LEN, C_AUDIO, C_EXTRA, C_CH, C_OUT, C_STATUS = range(7)
 
     def __init__(self):
         super().__init__()
@@ -5010,8 +5042,8 @@ class MainWindow(QtWidgets.QMainWindow):
         sl.addLayout(bar)
 
         self.tree = DropTree()
-        self.tree.setColumnCount(6)
-        self.tree.setHeaderLabels(["SOURCE", "LENGTH", "AUDIO TRACK", "CHANNELS", "OUTPUT", "STATUS"])
+        self.tree.setColumnCount(7)
+        self.tree.setHeaderLabels(["SOURCE", "LENGTH", "AUDIO TRACK", "MORE AUDIO", "CHANNELS", "OUTPUT", "STATUS"])
         self.tree.setRootIsDecorated(False)
         self.tree.setTextElideMode(Qt.TextElideMode.ElideMiddle)
         self.tree.setAlternatingRowColors(False)
@@ -5023,11 +5055,14 @@ class MainWindow(QtWidgets.QMainWindow):
         hdr = self.tree.header()
         hdr.setStretchLastSection(False)
         hdr.setSectionResizeMode(self.C_FILE, QtWidgets.QHeaderView.ResizeMode.Stretch)
-        for col, w in ((self.C_LEN, 62), (self.C_AUDIO, 215), (self.C_CH, 232), (self.C_OUT, 205), (self.C_STATUS, 104)):
+        for col, w in ((self.C_LEN, 64), (self.C_AUDIO, 195), (self.C_EXTRA, 96), (self.C_CH, 222), (self.C_OUT, 190),
+                       (self.C_STATUS, 94)):
             hdr.setSectionResizeMode(col, QtWidgets.QHeaderView.ResizeMode.Interactive)
             self.tree.setColumnWidth(col, w)
         hdr.model().setHeaderData(self.C_OUT, Qt.Orientation.Horizontal,
                                   tip_html("Output", "Double-click a name to rename that file."), Qt.ItemDataRole.ToolTipRole)
+        hdr.model().setHeaderData(self.C_EXTRA, Qt.Orientation.Horizontal, tip_html(*HELP["extra_col"]),
+                                  Qt.ItemDataRole.ToolTipRole)
         sl.addWidget(self.tree, 1)
 
         lb = QtWidgets.QHBoxLayout()
@@ -5038,6 +5073,13 @@ class MainWindow(QtWidgets.QMainWindow):
         self.cmb_lang.addItems(["jpn", "ger", "eng", "und"])
         self.cmb_lang.setFixedWidth(92)
         lb.addWidget(self.cmb_lang)
+        lb.addSpacing(10)
+        lb.addWidget(label("More audio", "field"))
+        self.btn_extra = tip(QtWidgets.QPushButton("None"), "extra")
+        self.btn_extra.setObjectName("add")
+        self.btn_extra.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_extra.clicked.connect(self._extra_menu)
+        lb.addWidget(self.btn_extra)
         lb.addStretch(1)
         self.btn_apply_all = tip(QtWidgets.QPushButton("Same audio for all"), "apply_all")
         self.btn_remove = tip(QtWidgets.QPushButton("Remove"), "remove")
@@ -5384,6 +5426,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.tree.itemSelectionChanged.connect(self._update_buttons)
         self.tree.currentItemChanged.connect(self._update_preview_panel)
         self.tree.itemDoubleClicked.connect(self._on_double_click)
+        self.tree.itemClicked.connect(lambda it, col: self._extra_row_menu(it) if col == self.C_EXTRA else None)
         self.tree.itemChanged.connect(self._on_item_changed)
         del_sc = QtGui.QShortcut(QtGui.QKeySequence(Qt.Key.Key_Delete), self.tree)
         del_sc.activated.connect(self._remove_selected)
@@ -5415,6 +5458,154 @@ class MainWindow(QtWidgets.QMainWindow):
         self.ed_out.textChanged.connect(self._update_buttons)
         self.cmb_lang.currentTextChanged.connect(self._apply_lang_pref)
         self.cmb_preset.currentIndexChanged.connect(self._preset_changed)
+
+    # ------------------------------------------------------------------ more audio (other languages)
+    def _extra_langs(self):
+        """'*' (all other languages) or a list of language codes."""
+        v = str(self.settings.value("extra_langs", "") or "")
+        return "*" if v == "*" else [x for x in v.split(",") if x]
+
+    def _set_extra_langs(self, v):
+        self.settings.setValue("extra_langs", v if v == "*" else ",".join(v))
+        self._refresh_extras()
+
+    def _extra_same_changed(self, on):
+        self.settings.setValue("extra_same_ch", "true" if on else "false")
+        self._refresh_extras()
+
+    def _extra_menu(self):
+        """Menu of the 'More audio' button: the languages found in the list."""
+        cur = self._extra_langs()
+        count = {}
+        for info in self.infos.values():
+            seen = set()
+            for t in info["audio"]:
+                if t["lang"] not in seen:
+                    seen.add(t["lang"])
+                    count[t["lang"]] = count.get(t["lang"], 0) + 1
+        langs = sorted(count, key=lambda x: (-count[x], x))
+        for x in ([] if cur == "*" else cur):
+            if x not in langs:
+                langs.append(x)
+        m = QtWidgets.QMenu(self)
+        a = m.addAction("None – only the chosen audio track")
+        a.setCheckable(True)
+        a.setChecked(cur != "*" and not cur)
+        a.triggered.connect(lambda: self._set_extra_langs([]))
+        a = m.addAction("All other languages")
+        a.setCheckable(True)
+        a.setChecked(cur == "*")
+        a.triggered.connect(lambda: self._set_extra_langs("*"))
+        if langs:
+            m.addSeparator()
+        for x in langs:
+            n = count.get(x, 0)
+            a = m.addAction(f"{LANG_NAMES.get(x, x)}  ({x})" + (f"  ·  in {n} row{'s' if n != 1 else ''}" if n else ""))
+            a.setCheckable(True)
+            a.setChecked(cur != "*" and x in cur)
+
+            def toggle(on, code=x):
+                lst = [] if self._extra_langs() == "*" else list(self._extra_langs())
+                if on and code not in lst:
+                    lst.append(code)
+                elif not on and code in lst:
+                    lst.remove(code)
+                self._set_extra_langs(lst)
+            a.toggled.connect(toggle)
+        if not self.infos:
+            m.addSeparator()
+            a = m.addAction("Add videos to see their languages")
+            a.setEnabled(False)
+        m.exec(self.btn_extra.mapToGlobal(QtCore.QPoint(0, self.btn_extra.height())))
+
+    def _row_extras(self, it):
+        """Audio track indices that go into this row's file besides the main track."""
+        key = it.data(self.C_FILE, Qt.ItemDataRole.UserRole)
+        info = self.infos.get(key)
+        combo = self.tree.itemWidget(it, self.C_AUDIO)
+        if info is None or combo is None:
+            return []
+        main = int(combo.currentData())
+        override = it.data(self.C_EXTRA, Qt.ItemDataRole.UserRole)
+        if override is not None:
+            return [x for x in override if x != main and x < len(info["audio"])]
+        langs = self._extra_langs()
+        main_lang = info["audio"][main]["lang"]
+        out, used = [], {main_lang}
+        order = [t["lang"] for t in info["audio"]] if langs == "*" else langs
+        for lang in order:
+            if lang in used:
+                continue
+            t = next((t for t in info["audio"] if t["lang"] == lang and t["a"] != main), None)
+            if t is not None:
+                out.append(t["a"])
+                used.add(lang)
+        return out
+
+    def _refresh_extras(self, *_):
+        cur = self._extra_langs()
+        if cur == "*":
+            self.btn_extra.setText("All other languages")
+        elif cur:
+            self.btn_extra.setText(", ".join(LANG_NAMES.get(x, x) for x in cur))
+        else:
+            self.btn_extra.setText("None")
+        self.btn_extra.setIcon(make_icon("dot", self.c["accent_text"] if cur else self.c["border_hi"], 12))
+        same = self.cb_extra_ch.isChecked() if hasattr(self, "cb_extra_ch") else True
+        self.tree.blockSignals(True)
+        for key, it in self.items.items():
+            info = self.infos.get(key)
+            if info is None:
+                continue
+            ex = self._row_extras(it)
+            own = it.data(self.C_EXTRA, Qt.ItemDataRole.UserRole) is not None
+            text = ("+ " + ", ".join(info["audio"][x]["lang"] for x in ex)) if ex else "–"
+            it.setText(self.C_EXTRA, text + ("  ✎" if own else ""))
+            it.setForeground(self.C_EXTRA, QtGui.QBrush(QtGui.QColor(self.c["text"] if ex else self.c["border_hi"])))
+            lines = [f"#{x + 1} · {LANG_NAMES.get(info['audio'][x]['lang'], info['audio'][x]['lang'])} · "
+                     f"{audio_label(info['audio'][x])}" for x in ex]
+            it.setToolTip(self.C_EXTRA, tip_html(
+                "More audio tracks" + (" (set for this row)" if own else ""),
+                ("Also in the file, after the main track:  " + "  |  ".join(lines) if lines else
+                 "Only the main audio track.") + ("  Same channels as the main track where the layout matches."
+                                                   if lines and same else "")
+                + "  Click to choose for this row."))
+        self.tree.blockSignals(False)
+
+    def _extra_row_menu(self, it):
+        key = it.data(self.C_FILE, Qt.ItemDataRole.UserRole)
+        info = self.infos.get(key)
+        combo = self.tree.itemWidget(it, self.C_AUDIO)
+        if info is None or combo is None or self.worker is not None:
+            return
+        main = int(combo.currentData())
+        cur = set(self._row_extras(it))
+        own = it.data(self.C_EXTRA, Qt.ItemDataRole.UserRole) is not None
+        m = QtWidgets.QMenu(self)
+        a = m.addAction("Like the “More audio” setting below")
+        a.setCheckable(True)
+        a.setChecked(not own)
+        a.triggered.connect(lambda: (it.setData(self.C_EXTRA, Qt.ItemDataRole.UserRole, None), self._refresh_extras()))
+        m.addSeparator()
+        for t in info["audio"]:
+            a = m.addAction(f"#{t['a'] + 1} · {LANG_NAMES.get(t['lang'], t['lang'])} · {audio_label(t)}"
+                            + ("   (main track)" if t["a"] == main else ""))
+            a.setCheckable(True)
+            a.setChecked(t["a"] in cur or t["a"] == main)
+            a.setEnabled(t["a"] != main)
+
+            def toggle(on, x=t["a"]):
+                lst = list(self._row_extras(it))
+                if on and x not in lst:
+                    lst.append(x)
+                elif not on and x in lst:
+                    lst.remove(x)
+                it.setData(self.C_EXTRA, Qt.ItemDataRole.UserRole, sorted(lst))
+                self._refresh_extras()
+            a.toggled.connect(toggle)
+        r = self.tree.visualItemRect(it)
+        x = self.tree.header().sectionViewportPosition(self.C_EXTRA)
+        m.exec(self.tree.viewport().mapToGlobal(QtCore.QPoint(x, r.bottom())))
 
     # ------------------------------------------------------------------ advanced tab
     def _build_advanced(self):
@@ -5506,6 +5697,10 @@ class MainWindow(QtWidgets.QMainWindow):
         row(g, "Channels", self.cmb_ch)
         self.cmb_loud = combo(LOUDNESS, "loudness")
         row(g, "Loudness", self.cmb_loud)
+        self.cb_extra_ch = tip(QtWidgets.QCheckBox("More audio: same channels as the main track"), "extra_same_ch")
+        self.cb_extra_ch.setChecked(self.settings.value("extra_same_ch", "true") == "true")
+        self.cb_extra_ch.toggled.connect(self._extra_same_changed)
+        lay.addWidget(self.cb_extra_ch)
 
         # extras
         p, lay = card()
@@ -5666,6 +5861,8 @@ class MainWindow(QtWidgets.QMainWindow):
         self._refresh_names()
         if hasattr(self, "lbl_fmt"):
             self._set_format(self.fmt, save=False)
+        if hasattr(self, "btn_extra"):
+            self._refresh_extras()
         self.tree.viewport().update()
         if save:
             self.settings.setValue("theme", theme)
@@ -5958,6 +6155,7 @@ class MainWindow(QtWidgets.QMainWindow):
             "separate_tracks": self._sep(),
             "hq": self.cb_hq.isChecked(),
             "fmt": dict(self.fmt),
+            "extra_same_ch": self.cb_extra_ch.isChecked(),
             "out_dir": self.ed_out.text().strip(),
             "skip_existing": self.cb_skip.isChecked(),
             "keep_stems": self.cb_keep.isChecked(),
@@ -6050,7 +6248,7 @@ class MainWindow(QtWidgets.QMainWindow):
             self.ed_out.setText(str(base / "out"))
         self.tree.blockSignals(True)
         for src in srcs:
-            it = QtWidgets.QTreeWidgetItem(["", "", "", "", "", ""])
+            it = QtWidgets.QTreeWidgetItem(["", "", "", "", "", "", ""])
             short = {"Main feature": "main", "Episode": "episode", "Play all": "play all"}.get(src.get("tag"), "")
             it.setText(self.C_FILE, src["name"] + (f"  ({short})" if short else ""))
             it.setToolTip(self.C_FILE, tip_html(src["name"] + (f"  ·  {src['tag']}" if src.get("tag") else ""),
@@ -6118,6 +6316,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self._select_lang(combo, info)
         self._on_track_changed(key)
         self._set_status(it, "Ready", "idle")
+        self._refresh_extras()
         self._rebuild_prev_files()
         if self.tree.currentItem() is None:
             self.tree.setCurrentItem(it)
@@ -6136,6 +6335,7 @@ class MainWindow(QtWidgets.QMainWindow):
             return
         track = info["audio"][int(combo.currentData())]
         chips.set_channels(track["names"])
+        self._refresh_extras()
         if self.tree.currentItem() is it:
             self._update_preview_panel()
 
@@ -6298,6 +6498,7 @@ class MainWindow(QtWidgets.QMainWindow):
             w.setEnabled(not running and ai)
         self.cb_hq.setEnabled(not running and ai and not self._is_passthrough())
         self.btn_apply_all.setEnabled(not running and len(self.infos) > 1 and bool(self.tree.selectedItems()))
+        self.btn_extra.setEnabled(not running)
         self.btn_remove.setEnabled(not running and bool(self.tree.selectedItems()))
         self.tree.setAcceptDrops(not running)
         for key, it in self.items.items():
@@ -6368,7 +6569,7 @@ class MainWindow(QtWidgets.QMainWindow):
             src = self.sources[key]
             jobs.append({"row": i, "src": src, "name": src["name"], "info": info, "audio": a,
                          "ch_names": ch_names, "channels": ch_sel, "all_ch": len(ch_sel) == len(ch_names),
-                         "out_name": out_name})
+                         "out_name": out_name, "extras": self._row_extras(it)})
             self._set_status(it, "Waiting", "muted")
         if not jobs:
             return
