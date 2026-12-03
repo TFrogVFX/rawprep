@@ -1,0 +1,7 @@
+__pycache__/
+*.pyc
+*.bak
+*.log
+tools/_build/
+ui/
+models/

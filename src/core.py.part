@@ -1,0 +1,1048 @@
+# ----------------------------------------------------------------------------
+# Helpers
+# ----------------------------------------------------------------------------
+
+class Cancelled(Exception):
+    pass
+
+
+def refresh_path():
+    """Reload PATH from the registry so tools installed via winget are found
+    without logging off (e.g. right after the setup)."""
+    if not WIN:
+        return
+    import winreg
+    dirs = []
+    for hive, key in (
+        (winreg.HKEY_LOCAL_MACHINE, r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment"),
+        (winreg.HKEY_CURRENT_USER, "Environment"),
+    ):
+        try:
+            with winreg.OpenKey(hive, key) as k:
+                dirs += os.path.expandvars(winreg.QueryValueEx(k, "Path")[0]).split(";")
+        except OSError:
+            pass
+    dirs += [os.path.expandvars(r"%LOCALAPPDATA%\Microsoft\WinGet\Links"),
+             os.path.expandvars(r"%ProgramFiles%\WinGet\Links")]
+    seen, merged = set(), []
+    for d in os.environ.get("PATH", "").split(os.pathsep) + dirs:
+        if d and d.lower() not in seen:
+            seen.add(d.lower())
+            merged.append(d)
+    os.environ["PATH"] = os.pathsep.join(merged)
+
+
+def find_tool(name):
+    exe = name + (".exe" if WIN else "")
+    local = APP_DIR / exe
+    if local.is_file():
+        return str(local)
+    hit = shutil.which(name)
+    if hit or not WIN:
+        return hit
+    base = Path(os.environ.get("LOCALAPPDATA", "")) / "Microsoft" / "WinGet" / "Packages"
+    for p in base.glob(f"Gyan.FFmpeg*/*/bin/{exe}"):
+        return str(p)
+    return None
+
+
+refresh_path()
+FFMPEG = find_tool("ffmpeg")
+FFPROBE = find_tool("ffprobe")
+FFPLAY = find_tool("ffplay")
+
+_ENCODERS = None
+
+
+def has_encoder(name):
+    global _ENCODERS
+    if _ENCODERS is None:
+        try:
+            r = subprocess.run([FFMPEG, "-hide_banner", "-encoders"], capture_output=True,
+                               text=True, encoding="utf-8", errors="replace",
+                               creationflags=CREATE_NO_WINDOW, timeout=20)
+            _ENCODERS = r.stdout
+        except Exception:
+            _ENCODERS = ""
+    return f" {name} " in _ENCODERS
+
+
+def write_log_file(text):
+    try:
+        with open(LOG_PATH, "a", encoding="utf-8") as f:
+            f.write(time.strftime("[%Y-%m-%d %H:%M:%S] ") + text + "\n")
+    except Exception:
+        pass
+
+
+def fmt_time(sec):
+    sec = int(max(0, sec or 0))
+    h, rem = divmod(sec, 3600)
+    m, s = divmod(rem, 60)
+    return f"{h}:{m:02d}:{s:02d}" if h else f"{m}:{s:02d}"
+
+
+def fmt_size(n):
+    n = float(n or 0)
+    for unit in ("B", "KB", "MB", "GB"):
+        if n < 1024 or unit == "GB":
+            return f"{n:.0f} {unit}" if unit in ("B", "KB") else f"{n:.1f} {unit}"
+        n /= 1024
+    return ""
+
+
+def _float(v, default=None):
+    try:
+        return float(v)
+    except (TypeError, ValueError):
+        return default
+
+
+def natural_key(s):
+    return [int(t) if t.isdigit() else t.lower() for t in re.split(r"(\d+)", str(s))]
+
+
+def safe_filename(name, fallback="output"):
+    name = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", str(name)).strip(" .")
+    return name or fallback
+
+
+# ----------------------------------------------------------------------------
+# Channels
+# ----------------------------------------------------------------------------
+
+DEFAULT_LAYOUTS = {1: "mono", 2: "stereo", 3: "3.0", 4: "quad", 5: "5.0(side)",
+                   6: "5.1(side)", 7: "6.1", 8: "7.1"}
+
+# channel layouts in FFmpeg order
+CH_LAYOUTS = {
+    "mono": ["FC"],
+    "stereo": ["FL", "FR"],
+    "2.1": ["FL", "FR", "LFE"],
+    "3.0": ["FL", "FR", "FC"],
+    "3.0(back)": ["FL", "FR", "BC"],
+    "3.1": ["FL", "FR", "FC", "LFE"],
+    "4.0": ["FL", "FR", "FC", "BC"],
+    "quad": ["FL", "FR", "BL", "BR"],
+    "quad(side)": ["FL", "FR", "SL", "SR"],
+    "4.1": ["FL", "FR", "FC", "LFE", "BC"],
+    "5.0": ["FL", "FR", "FC", "BL", "BR"],
+    "5.0(side)": ["FL", "FR", "FC", "SL", "SR"],
+    "5.1": ["FL", "FR", "FC", "LFE", "BL", "BR"],
+    "5.1(side)": ["FL", "FR", "FC", "LFE", "SL", "SR"],
+    "6.0": ["FL", "FR", "FC", "BC", "SL", "SR"],
+    "6.1": ["FL", "FR", "FC", "LFE", "BC", "SL", "SR"],
+    "7.0": ["FL", "FR", "FC", "BL", "BR", "SL", "SR"],
+    "7.1": ["FL", "FR", "FC", "LFE", "BL", "BR", "SL", "SR"],
+    "7.1(wide)": ["FL", "FR", "FC", "LFE", "BL", "BR", "FLC", "FRC"],
+    "7.1(wide-side)": ["FL", "FR", "FC", "LFE", "FLC", "FRC", "SL", "SR"],
+}
+CH_SHORT = {"FL": "L", "FR": "R", "FC": "C", "LFE": "LFE", "BL": "Lb", "BR": "Rb",
+            "SL": "Ls", "SR": "Rs", "BC": "Cb", "FLC": "Lc", "FRC": "Rc"}
+CH_LONG = {"FL": "Front left", "FR": "Front right", "FC": "Center (usually dialogue)",
+           "LFE": "Subwoofer (LFE)", "BL": "Back left", "BR": "Back right",
+           "SL": "Surround left", "SR": "Surround right", "BC": "Back center",
+           "FLC": "Front left-center", "FRC": "Front right-center"}
+# share (left, right) in the stereo downmix of the selected channels
+CH_DOWNMIX = {"FL": (1, 0), "FR": (0, 1), "FC": (0.707, 0.707), "LFE": (0.5, 0.5),
+              "BL": (0.707, 0), "BR": (0, 0.707), "SL": (0.707, 0), "SR": (0, 0.707),
+              "BC": (0.5, 0.5), "FLC": (1, 0), "FRC": (0, 1)}
+
+
+def channel_names(layout, n):
+    names = CH_LAYOUTS.get((layout or "").lower())
+    if names and len(names) == n:
+        return list(names)
+    if n == 1:
+        return ["FC"]
+    if n == 2:
+        return ["FL", "FR"]
+    return [f"c{i}" for i in range(n)]
+
+
+def ch_short(name):
+    if name in CH_SHORT:
+        return CH_SHORT[name]
+    if re.fullmatch(r"c\d+", name):
+        return f"Ch{int(name[1:]) + 1}"
+    return name
+
+
+def ch_tag(names, selected):
+    return "-".join(ch_short(names[i]) for i in selected)
+
+
+def pan_filter(names, selected):
+    """Stereo from the selected channels. '<' normalizes -> no clipping,
+    a single channel (e.g. center only) ends up at full level on L and R."""
+    left, right = [], []
+    for i in selected:
+        gl, gr = CH_DOWNMIX.get(names[i], (0.707, 0.707))
+        if gl:
+            left.append(f"{gl:g}*c{i}")
+        if gr:
+            right.append(f"{gr:g}*c{i}")
+    left = left or right
+    right = right or left
+    return f"pan=stereo|c0<{'+'.join(left)}|c1<{'+'.join(right)}"
+
+
+def align_filter(track, vstart):
+    """Puts the audio start exactly on the first video frame: a delay is filled with silence,
+    a lead is cut off. The MOV then needs no edit list for the audio (Premiere & co. partly
+    ignore it -> audio would be shifted)."""
+    offset = track["start"] - vstart
+    n = int(round(abs(offset) * track["sr"]))
+    f = "asetpts=PTS-STARTPTS"
+    if n > 0 and offset > 0:
+        ch = max(1, int(track["channels"] or 2))
+        f += ",adelay=delays=" + "|".join([f"{n}S"] * ch)
+    elif n > 0:
+        f += f",atrim=start_sample={n},asetpts=PTS-STARTPTS"
+    return f
+
+
+def join_filters(*parts):
+    return ",".join(x for x in parts if x)
+
+
+_PROGRESS_KEY = re.compile(r"^[a-z_0-9]+=")
+
+
+def run_ffmpeg(args, duration, on_progress=None, cancel_event=None):
+    """Runs ffmpeg, reports progress 0..1, stops when cancel_event is set."""
+    cmd = [FFMPEG, "-hide_banner", "-nostdin", "-v", "error", "-nostats",
+           "-progress", "pipe:1", "-y"] + [str(a) for a in args]
+    proc = subprocess.Popen(
+        cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        text=True, encoding="utf-8", errors="replace",
+        creationflags=CREATE_NO_WINDOW,
+    )
+    errors = []
+    try:
+        for line in proc.stdout:
+            if cancel_event is not None and cancel_event.is_set():
+                proc.kill()
+                proc.wait()
+                raise Cancelled()
+            line = line.strip()
+            if not line:
+                continue
+            if line.startswith(("out_time_us=", "out_time_ms=")):
+                val = line.split("=", 1)[1]
+                if val.isdigit() and duration and duration > 0 and on_progress:
+                    on_progress(min(1.0, int(val) / 1e6 / duration))
+            elif _PROGRESS_KEY.match(line):
+                continue
+            else:
+                errors.append(line)
+        proc.wait()
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+    if cancel_event is not None and cancel_event.is_set():
+        raise Cancelled()
+    if proc.returncode != 0:
+        raise RuntimeError("ffmpeg error:\n" + "\n".join(errors[-15:]))
+
+
+class _SafeDict(dict):
+    def __missing__(self, key):
+        return "{" + key + "}"
+
+
+def episode_tokens(base):
+    m = re.search(r"S(\d{1,2})[ ._-]?E(\d{1,3})", base, re.I)
+    if m:
+        s, e = int(m.group(1)), int(m.group(2))
+        return f"E{e:02d}", f"S{s:02d}E{e:02d}"
+    m = re.search(r"(?:\bE|\bEP|Episode|Folge)[ ._-]?(\d{1,3})\b", base, re.I)
+    if m:
+        e = int(m.group(1))
+        return f"E{e:02d}", f"E{e:02d}"
+    return "", ""
+
+
+def make_out_name(pattern, stem, idx, stems_tag, ch="all"):
+    ep, se = episode_tokens(stem)
+    try:
+        name = pattern.format_map(_SafeDict(
+            name=stem, ep=ep, se=se, stems=stems_tag, idx=f"{idx:02d}", ch=ch))
+    except (ValueError, IndexError):
+        name = stem
+    return safe_filename(name, stem) + ".mov"
+
+
+# ----------------------------------------------------------------------------
+# Blu-ray folders (BDMV)
+# ----------------------------------------------------------------------------
+
+BD_AUDIO = {0x80: "LPCM", 0x81: "AC-3", 0x82: "DTS", 0x83: "TrueHD", 0x84: "E-AC-3", 0x85: "DTS-HD HRA",
+            0x86: "DTS-HD MA", 0xA1: "E-AC-3", 0xA2: "DTS-HD", 0x03: "MPEG audio", 0x04: "MPEG audio"}
+BD_VIDEO = {0x01: "MPEG-1", 0x02: "MPEG-2", 0x1B: "H.264", 0x20: "H.264 MVC", 0xEA: "VC-1", 0x24: "HEVC"}
+BD_LAYOUT = {1: "mono", 3: "stereo", 6: "multichannel", 12: "stereo + multichannel"}
+BD_RES = {1: "480i", 2: "576i", 3: "480p", 4: "1080i", 5: "720p", 6: "1080p", 7: "576p", 8: "2160p"}
+GENERIC_DISC = re.compile(r"^(disc|disk|dvd|bd|cd|d|vol|volume)[ ._-]*\d+$", re.I)
+
+
+def _u16(b, o):
+    return int.from_bytes(b[o:o + 2], "big")
+
+
+def _u32(b, o):
+    return int.from_bytes(b[o:o + 4], "big")
+
+
+def _lang(raw):
+    s = bytes(raw).decode("ascii", "replace").strip().lower()
+    return s if re.fullmatch(r"[a-z]{3}", s) else "und"
+
+
+def _parse_stn(b, p):
+    """STN table of a play item -> (audio, subtitles, video)."""
+    counts = b[p + 4:p + 11]
+    q = p + 16
+    audio, subs, video = [], [], {}
+    for kind, cnt in zip(("video", "audio", "pg", "ig", "audio2", "video2", "pip"), counts):
+        for _ in range(cnt):
+            elen, etype = b[q], b[q + 1]
+            pid = {1: _u16(b, q + 2), 2: _u16(b, q + 4), 3: _u16(b, q + 3), 4: _u16(b, q + 3)}.get(etype)
+            q += 1 + elen
+            alen, coding = b[q], b[q + 1]
+            a = b[q + 1:q + 1 + alen]
+            q += 1 + alen
+            if kind == "video" and not video:
+                video = {"codec": BD_VIDEO.get(coding, f"0x{coding:02X}"),
+                         "res": BD_RES.get(a[1] >> 4, "") if len(a) > 1 else ""}
+            elif kind == "audio":
+                audio.append({"pid": pid, "codec": BD_AUDIO.get(coding, f"0x{coding:02X}"),
+                              "layout": BD_LAYOUT.get(a[1] >> 4, "") if len(a) > 1 else "",
+                              "lang": _lang(a[2:5])})
+            elif kind == "pg":
+                subs.append({"pid": pid, "lang": _lang(a[2:5] if coding == 0x92 else a[1:4])})
+    return audio, subs, video
+
+
+def parse_mpls(path):
+    """Blu-ray playlist (.mpls) -> dict(items=[(clip, t_in, t_out)], duration, audio, subs, video)
+    Times are in seconds on the clip's own clock (same as the PTS in the .m2ts)."""
+    try:
+        b = Path(path).read_bytes()
+    except OSError:
+        return None
+    if b[:4] != b"MPLS" or len(b) < 48:
+        return None
+    try:
+        pl = _u32(b, 8)
+        n = _u16(b, pl + 6)
+        pos = pl + 10
+        items, audio, subs, video = [], [], [], {}
+        for k in range(n):
+            ln = _u16(b, pos)
+            clip = b[pos + 2:pos + 7].decode("ascii", "replace")
+            multi = bool(_u16(b, pos + 11) & 0x10)
+            t_in, t_out = _u32(b, pos + 14) / 45000, _u32(b, pos + 18) / 45000
+            items.append((clip, t_in, t_out))
+            if k == 0:
+                p = pos + 34
+                if multi:
+                    p += 2 + 10 * max(0, b[p] - 1)
+                try:
+                    audio, subs, video = _parse_stn(b, p)
+                except (IndexError, ValueError):
+                    pass
+            pos += 2 + ln
+    except (IndexError, ValueError):
+        return None
+    if not items:
+        return None
+    return {"items": items, "duration": sum(max(0.0, o - i) for _, i, o in items),
+            "audio": audio, "subs": subs, "video": video}
+
+
+def _child(p, name):
+    """Case-insensitive child folder/file (BDMV vs bdmv on some rips)."""
+    q = p / name
+    if q.exists():
+        return q
+    try:
+        for c in p.iterdir():
+            if c.name.lower() == name.lower():
+                return c
+    except OSError:
+        pass
+    return None
+
+
+def _is_bdmv(p):
+    return p.is_dir() and (_child(p, "STREAM") is not None or _child(p, "PLAYLIST") is not None)
+
+
+def find_bdmv(path, depth=3):
+    """BDMV folders in / under / above `path`: disc root, the BDMV folder itself, a file inside it,
+    or a parent folder with DISC1, DISC2 … in it."""
+    p = Path(path)
+    if p.is_file():
+        for parent in p.parents:
+            if parent.name.upper() == "BDMV" and _is_bdmv(parent):
+                return [parent]
+        return []
+    if not p.is_dir():
+        return []
+    if p.name.upper() == "BDMV" and _is_bdmv(p):
+        return [p]
+    b = _child(p, "BDMV")
+    if b is not None and _is_bdmv(b):
+        return [b]
+    if p.name.upper() in ("STREAM", "PLAYLIST") and _is_bdmv(p.parent):
+        return [p.parent]
+    if depth <= 0:
+        return []
+    out = []
+    try:
+        subs = sorted((d for d in p.iterdir() if d.is_dir() and not d.name.startswith(".")),
+                      key=lambda d: natural_key(d.name))
+    except OSError:
+        return []
+    for d in subs:
+        out += find_bdmv(d, depth - 1)
+    return out
+
+
+def _clean_label(s):
+    t = re.sub(r"^(\s*\[[^\]]*\])+\s*", "", s).strip()
+    return t or s
+
+
+def disc_labels(bdmv):
+    """-> (long label for file names, short label for the list)"""
+    root = Path(bdmv).parent
+    name = root.name or "Blu-ray"
+    if GENERIC_DISC.match(name) and root.parent.name:
+        return f"{_clean_label(root.parent.name)} {name}", name
+    lab = _clean_label(name)
+    return lab, (lab if len(lab) <= 28 else lab[:26] + "…")
+
+
+def _probe_duration(path):
+    try:
+        r = subprocess.run([FFPROBE, "-v", "error", "-show_entries", "format=duration", "-of",
+                            "default=nw=1:nk=1", str(path)], capture_output=True, text=True,
+                           timeout=60, creationflags=CREATE_NO_WINDOW)
+        return _float(r.stdout.strip(), 0.0) or 0.0
+    except Exception:
+        return 0.0
+
+
+def scan_disc(bdmv):
+    """Reads all playlists of a Blu-ray folder -> dict(bdmv, label, short, titles)."""
+    bdmv = Path(bdmv)
+    label, short = disc_labels(bdmv)
+    stream = _child(bdmv, "STREAM")
+    clips = {}
+    if stream is not None:
+        try:
+            clips = {f.stem: f for f in stream.iterdir()
+                     if f.is_file() and f.suffix.lower() in (".m2ts", ".mts")}
+        except OSError:
+            clips = {}
+    sizes = {k: (f.stat().st_size if f.exists() else 0) for k, f in clips.items()}
+    titles = []
+    plist = _child(bdmv, "PLAYLIST")
+    if plist is not None:
+        for f in sorted(plist.iterdir(), key=lambda x: x.name):
+            if f.suffix.lower() != ".mpls":
+                continue
+            pl = parse_mpls(f)
+            if pl is None:
+                continue
+            missing = [c for c, _, _ in pl["items"] if c not in clips]
+            if missing:   # e.g. 3D-only (SSIF) playlists
+                continue
+            used = list(dict.fromkeys(c for c, _, _ in pl["items"]))
+            titles.append({"id": f.stem, "items": [(str(clips[c]), i, o) for c, i, o in pl["items"]],
+                           "clips": used, "duration": pl["duration"], "audio": pl["audio"],
+                           "subs": pl["subs"], "video": pl["video"],
+                           "size": sum(sizes.get(c, 0) for c in used)})
+    if not titles:   # no playlists (incomplete rip) -> every clip is a title
+        for name in sorted(clips):
+            titles.append({"id": name, "items": [(str(clips[name]), None, None)], "clips": [name],
+                           "duration": _probe_duration(clips[name]), "audio": [], "subs": [], "video": {},
+                           "size": sizes.get(name, 0), "no_playlist": True})
+    classify_titles(titles)
+    return {"bdmv": str(bdmv), "label": label, "short": short, "titles": titles}
+
+
+def classify_titles(titles):
+    """Marks duplicates, short titles, 'play all' playlists, episodes and the main feature."""
+    seen = {}
+    for t in titles:
+        key = tuple((Path(p).name, round(i or 0, 2), round(o or 0, 2)) for p, i, o in t["items"])
+        if key in seen:
+            t["dup_of"] = seen[key]
+        else:
+            seen[key] = t["id"]
+        t["short"] = t["duration"] < SHORT_TITLE
+        t["kind"] = ""
+    real = [t for t in titles if not t.get("dup_of") and not t["short"]]
+    for p in real:
+        if len(p["clips"]) < 2:
+            continue
+        parts = [t for t in real if t is not p and set(t["clips"]) <= set(p["clips"])
+                 and len(t["clips"]) < len(p["clips"])]
+        if len(parts) >= 2 and abs(sum(t["duration"] for t in parts) - p["duration"]) <= 0.1 * p["duration"]:
+            p["kind"] = "playall"
+            for t in parts:
+                t["kind"] = "episode"
+    if not any(t["kind"] == "episode" for t in real):
+        cand = [t for t in real if t["kind"] != "playall"]
+        if cand:
+            max(cand, key=lambda t: t["duration"])["kind"] = "main"
+    return titles
+
+
+def title_tag(t):
+    if t.get("dup_of"):
+        return f"same as {t['dup_of']}"
+    return {"main": "Main feature", "playall": "Play all", "episode": "Episode"}.get(t.get("kind"), "")
+
+
+def bd_audio_summary(t, limit=4):
+    parts = [f"{a['lang']} {a['codec']}" + (" surround" if a["layout"] == "multichannel" else "")
+             for a in t.get("audio", [])]
+    more = len(parts) - limit
+    return ", ".join(parts[:limit]) + (f" +{more}" if more > 0 else "")
+
+
+def write_concat(items, dst):
+    """ffconcat list: one entry per clip, cut to the playlist's in/out points."""
+    def q(s):
+        return "'" + s.replace("'", "'\\''") + "'"
+    lines = ["ffconcat version 1.0"]
+    for path, t_in, t_out in items:
+        lines.append("file " + q(Path(path).as_posix()))
+        if t_in is not None:
+            lines.append(f"inpoint {t_in:.6f}")
+        if t_out is not None:
+            lines.append(f"outpoint {t_out:.6f}")
+    Path(dst).write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+def bd_clip_audio(path):
+    """Language info for a single .m2ts that sits in BDMV/STREAM (taken from the longest playlist using it)."""
+    p = Path(path)
+    if p.suffix.lower() not in (".m2ts", ".mts") or p.parent.name.upper() != "STREAM":
+        return None
+    plist = _child(p.parent.parent, "PLAYLIST")
+    if plist is None:
+        return None
+    best = None
+    try:
+        for f in plist.iterdir():
+            if f.suffix.lower() != ".mpls":
+                continue
+            pl = parse_mpls(f)
+            if pl and any(c == p.stem for c, _, _ in pl["items"]) and pl["audio"]:
+                if best is None or pl["duration"] > best["duration"]:
+                    best = pl
+    except OSError:
+        return None
+    return best["audio"] if best else None
+
+
+# ----------------------------------------------------------------------------
+# Sources (a file, or a Blu-ray title made of one or more clips)
+# ----------------------------------------------------------------------------
+
+def file_source(path):
+    p = Path(path)
+    return {"key": str(p), "kind": "file", "name": p.name, "stem": p.stem, "path": str(p),
+            "pre": [], "url": str(p), "bd_audio": bd_clip_audio(p), "duration": None,
+            "tip": str(p), "tag": ""}
+
+
+def bd_source(disc, t, list_dir):
+    key = f"bd:{disc['bdmv']}#{t['id']}"
+    items = t["items"]
+    if len(items) == 1 and items[0][1] is None:
+        pre, url = [], items[0][0]
+    else:
+        lst = Path(list_dir) / f"{safe_filename(disc['short'])}_{t['id']}_{abs(hash(key)) % 10 ** 8}.ffconcat"
+        write_concat(items, lst)
+        pre, url = ["-f", "concat", "-safe", "0"], str(lst)
+    main = t.get("kind") == "main"
+    stem = disc["label"] if main else f"{disc['label']} {t['id']}"
+    clips = ", ".join(Path(p).name for p in dict.fromkeys(p for p, _, _ in items))
+    return {"key": key, "kind": "bd", "name": f"{disc['short']} · {t['id']}", "stem": stem,
+            "path": items[0][0], "pre": pre, "url": url, "bd_audio": t.get("audio") or None,
+            "segments": [(p, i, o) for p, i, o in items if i is not None] or None,
+            "duration": t["duration"] or None, "size": t.get("size", 0), "tag": title_tag(t),
+            "tip": f"{disc['bdmv']}\nPlaylist {t['id']}.mpls · {fmt_time(t['duration'])} · {clips}"}
+
+
+def inp(src, ss=None, t=None):
+    """ffmpeg input arguments for a source (optionally seeking)."""
+    a = []
+    if ss:
+        a += ["-ss", f"{ss:.3f}"]
+    if t:
+        a += ["-t", f"{t:.3f}"]
+    return a + list(src["pre"]) + ["-i", src["url"]]
+
+
+def inp_at(src, t, length=None):
+    """Input arguments starting exactly at `t` on the source's timeline.
+    Blu-ray titles seek inside the right clip directly (the concat demuxer only seeks roughly);
+    a preview window that crosses a clip change uses the concat list instead.
+    No input -t on purpose: FFmpeg 6.x mixes up -ss/-t on Blu-ray files whose streams start at
+    slightly different times -> callers reset timestamps with (a)setpts and cut with an output -t."""
+    segs = src.get("segments")
+    starts = src.get("clip_start") or {}
+    if not segs or not all(p in starts for p, _, _ in segs):
+        return inp(src, ss=t)
+    cum = 0.0
+    for k, (path, a, b) in enumerate(segs):
+        d = b - a
+        if t < cum + d or k == len(segs) - 1:
+            if length and k < len(segs) - 1 and cum + d - t < length - 0.05:
+                return inp(src, ss=t)
+            return inp({"pre": [], "url": path}, ss=max(0.0, a - starts[path] + (t - cum)))
+        cum += d
+    return inp(src, ss=t)
+
+
+def _clip_bounds(path):
+    """(start_time, end_time) of a clip as ffmpeg sees it."""
+    try:
+        r = subprocess.run([FFPROBE, "-v", "error", "-show_entries", "format=start_time,duration", "-of", "json",
+                            str(path)], capture_output=True, text=True, timeout=60, creationflags=CREATE_NO_WINDOW)
+        f = json.loads(r.stdout or "{}").get("format", {})
+        st = _float(f.get("start_time"), 0.0) or 0.0
+        return st, st + (_float(f.get("duration"), 0.0) or 0.0)
+    except Exception:
+        return None
+
+
+def prepare_bd(src):
+    """Reads where each clip starts/ends and rewrites the concat list: in/out points that cover a whole
+    clip are dropped (the concat demuxer would otherwise lose the last frames at every clip change)."""
+    segs = src.get("segments")
+    if not segs or src.get("clip_start") is not None:
+        return
+    bounds = {}
+    for p in dict.fromkeys(p for p, _, _ in segs):
+        b = _clip_bounds(p)
+        if b:
+            bounds[p] = b
+    src["clip_start"] = {p: b[0] for p, b in bounds.items()}
+    if src["pre"] and len(bounds) == len(set(p for p, _, _ in segs)):
+        items = []
+        for p, a, b in segs:
+            st, en = bounds[p]
+            items.append((p, None if a <= st + 0.05 else a, None if b >= en - 0.05 else b))
+        write_concat(items, src["url"])
+
+
+CODEC_LABEL = {"pcm_bluray": "LPCM", "pcm_dvd": "LPCM", "pcm_s16le": "PCM", "pcm_s24le": "PCM",
+               "pcm_s32le": "PCM", "truehd": "TrueHD", "ac3": "AC-3", "eac3": "E-AC-3", "aac": "AAC",
+               "flac": "FLAC", "opus": "Opus", "mp3": "MP3", "mp2": "MP2", "vorbis": "Vorbis", "alac": "ALAC"}
+
+
+def _codec_label(s):
+    c = s.get("codec_name", "?")
+    if c == "dts":
+        prof = str(s.get("profile") or "")
+        return prof if prof.startswith("DTS") else "DTS"
+    return CODEC_LABEL.get(c, c.upper() if len(c) <= 5 else c)
+
+
+def probe(src):
+    """Reads video / audio streams via ffprobe. src: source dict (or a plain path)."""
+    if not isinstance(src, dict):
+        src = file_source(src)
+    prepare_bd(src)
+    r = subprocess.run(
+        [FFPROBE, "-v", "error", "-print_format", "json", "-show_streams", "-show_format",
+         *src["pre"], src["url"]],
+        capture_output=True, text=True, encoding="utf-8", errors="replace",
+        creationflags=CREATE_NO_WINDOW,
+    )
+    if r.returncode != 0:
+        raise RuntimeError(r.stderr.strip() or "ffprobe error")
+    data = json.loads(r.stdout or "{}")
+    fmt = data.get("format", {})
+    info = {"duration": src.get("duration") or _float(fmt.get("duration"), 0.0) or 0.0,
+            "fps": None, "vcodec": None, "vstart": 0.0, "width": 0, "height": 0, "interlaced": False,
+            "audio": [], "subs": 0,
+            "size": src.get("size") or int(_float(fmt.get("size"), 0) or 0)}
+    if not info["size"] and Path(src["path"]).is_file():
+        info["size"] = Path(src["path"]).stat().st_size
+
+    for s in data.get("streams", []):
+        ctype = s.get("codec_type")
+        tags = {k.lower(): v for k, v in (s.get("tags") or {}).items()}
+        if ctype == "video" and info["vcodec"] is None \
+                and not (s.get("disposition") or {}).get("attached_pic"):
+            info["vcodec"] = s.get("codec_name")
+            fr = s.get("r_frame_rate") or s.get("avg_frame_rate")
+            if fr and fr not in ("0/0", "0/1"):
+                info["fps"] = fr
+            info["vstart"] = _float(s.get("start_time"), 0.0) or 0.0
+            info["width"], info["height"] = int(s.get("width") or 0), int(s.get("height") or 0)
+            info["interlaced"] = str(s.get("field_order") or "progressive") not in ("progressive", "unknown")
+            if not info["duration"]:
+                info["duration"] = _float(s.get("duration"), 0.0) or 0.0
+        elif ctype == "audio":
+            pid = None
+            try:
+                pid = int(str(s.get("id", "")), 16) if str(s.get("id", "")).startswith("0x") else None
+            except ValueError:
+                pid = None
+            info["audio"].append({
+                "a": len(info["audio"]),
+                "codec": s.get("codec_name", "?"),
+                "label": _codec_label(s),
+                "channels": s.get("channels", 0),
+                "lang": (tags.get("language") or "und").lower(),
+                "title": tags.get("title", ""),
+                "start": _float(s.get("start_time"), 0.0) or 0.0,
+                "sr": int(_float(s.get("sample_rate"), 48000) or 48000),
+                "layout": "" if str(s.get("channel_layout", "")).startswith("unknown")
+                          else (s.get("channel_layout", "") or ""),
+                "pid": pid,
+            })
+        elif ctype == "subtitle":
+            info["subs"] += 1
+
+    # languages of Blu-ray streams come from the playlist (m2ts files have none)
+    bd = src.get("bd_audio") or []
+    if bd:
+        by_pid = {x["pid"]: x for x in bd if x.get("pid") is not None}
+        for k, a in enumerate(info["audio"]):
+            ref = by_pid.get(a["pid"]) if a["pid"] is not None else None
+            if ref is None and a["pid"] is None and k < len(bd):
+                ref = bd[k]
+            if ref is not None and a["lang"] == "und":
+                a["lang"] = ref["lang"]
+
+    # missing channel layout in the container -> decode the first frames
+    for a in info["audio"]:
+        if not a["layout"]:
+            a["layout"] = _frame_layout(src, a["a"])
+        if not a["layout"]:
+            guess = DEFAULT_LAYOUTS.get(int(a["channels"] or 0), "")
+            if guess:
+                a["layout"] = guess
+                a["guessed"] = int(a["channels"] or 0) > 2   # mono/stereo are unambiguous
+        a["names"] = channel_names(a["layout"], int(a["channels"] or 0))
+
+    if info["vcodec"] is None:
+        raise RuntimeError("No video stream found")
+    if not info["audio"]:
+        raise RuntimeError("No audio stream found")
+    return info
+
+
+def _frame_layout(src, a_index):
+    try:
+        r = subprocess.run(
+            [FFPROBE, "-v", "error", "-select_streams", f"a:{a_index}",
+             "-read_intervals", "%+#5", "-show_entries", "frame=channel_layout",
+             "-of", "json", *src["pre"], src["url"]],
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            creationflags=CREATE_NO_WINDOW, timeout=30)
+        for f in json.loads(r.stdout or "{}").get("frames", []):
+            lay = f.get("channel_layout") or ""
+            if lay and not lay.startswith("unknown"):
+                return lay
+    except Exception:
+        pass
+    return ""
+
+
+def audio_label(a):
+    lay = a.get("layout") or f"{a['channels']}ch"
+    if a.get("guessed"):
+        lay += "?"
+    txt = f"#{a['a'] + 1} · {a['lang']} · {a.get('label') or a['codec']} · {lay}"
+    if a["title"]:
+        txt += f" · {a['title']}"
+    return txt
+
+
+def video_summary(info):
+    v = (info.get("vcodec") or "?").upper().replace("H264", "H.264").replace("HEVC", "HEVC")
+    res = f"{info['width']}×{info['height']}{'i' if info.get('interlaced') else ''}" if info.get("width") else ""
+    fps = ""
+    if info.get("fps"):
+        try:
+            n, d = info["fps"].split("/")
+            fps = f"{float(n) / float(d):.3f}".rstrip("0").rstrip(".") + " fps"
+        except (ValueError, ZeroDivisionError):
+            fps = ""
+    return " · ".join(x for x in (v, res, fps, fmt_time(info.get("duration")), fmt_size(info.get("size"))) if x)
+
+
+def deint_scale(width, interlaced=True):
+    """Filter for preview pictures: deinterlace if needed, square pixels, width."""
+    f = "yadif=deint=interlaced," if interlaced else ""
+    return f + f"scale=trunc(iw*sar/2)*2:ih,setsar=1,scale={width}:-2"
+
+
+def grab_frame(src, t, width=480, timeout=25):
+    """One video frame as JPEG bytes (or None)."""
+    if not FFMPEG:
+        return None
+    cmd = [FFMPEG, "-v", "error", "-nostdin", *inp_at(src, max(0.0, t)), "-map", "0:v:0", "-frames:v", "1",
+           "-vf", deint_scale(width), "-f", "image2pipe", "-c:v", "mjpeg", "-q:v", "4", "pipe:1"]
+    try:
+        r = subprocess.run(cmd, capture_output=True, timeout=timeout, creationflags=CREATE_NO_WINDOW)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return r.stdout if r.returncode == 0 and r.stdout else None
+
+
+def collect_inputs(paths):
+    """-> (video files, BDMV folders) for dropped / picked paths."""
+    files, discs = [], []
+    for p in paths:
+        p = Path(p)
+        if p.is_dir():
+            found = find_bdmv(p)
+            if found:
+                discs += found
+                continue
+            files.extend(sorted((f for f in p.iterdir() if f.is_file() and f.suffix.lower() in VIDEO_EXTS),
+                                key=lambda f: natural_key(f.name)))
+        elif p.is_file() and p.suffix.lower() in (".mpls", ".bdmv"):
+            discs += find_bdmv(p)
+        elif p.is_file() and p.suffix.lower() in VIDEO_EXTS:
+            files.append(p)
+    return files, list(dict.fromkeys(discs))
+
+
+# ----------------------------------------------------------------------------
+# AI separation
+# ----------------------------------------------------------------------------
+
+def model_files(hq):
+    return MODELS_HQ if hq else MODELS_FAST
+
+
+def download_file(url, dst, on_progress=None, cancel_event=None):
+    """Download to dst (via .part, so a broken download never looks complete)."""
+    dst = Path(dst)
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dst.with_name(dst.name + ".part")
+    req = urllib.request.Request(url, headers={"User-Agent": f"tfrog-{APP_NAME}/{APP_VERSION}"})
+    with urllib.request.urlopen(req, timeout=60) as r, open(tmp, "wb") as f:
+        total = int(r.headers.get("Content-Length") or 0)
+        done = 0
+        while True:
+            if cancel_event is not None and cancel_event.is_set():
+                raise Cancelled()
+            block = r.read(1 << 20)
+            if not block:
+                break
+            f.write(block)
+            done += len(block)
+            if on_progress and total:
+                on_progress(done / total)
+    if total and tmp.stat().st_size != total:
+        tmp.unlink(missing_ok=True)
+        raise RuntimeError("Download incomplete – check your internet connection.")
+    os.replace(tmp, dst)
+
+
+class Separator:
+    """Loads the CDX23 models once and keeps them in memory."""
+
+    def __init__(self):
+        self.models = []
+        self.hq = None
+        self.device = "cpu"
+        self.samplerate = 44100
+        self.lock = threading.Lock()
+
+    def unload(self):
+        with self.lock:
+            self.models = []
+            self.hq = None
+
+    def load(self, hq, log):
+        with self.lock:
+            if self.models and self.hq == hq:
+                return
+            import torch
+            from demucs.states import load_model
+
+            self.models = []
+            if torch.cuda.is_available():
+                try:
+                    # quick test: older GPUs are "available" but have no kernels in current wheels
+                    (torch.ones(8, device="cuda") * 2).sum().item()
+                    torch.cuda.empty_cache()
+                    self.device = "cuda"
+                    log(f"GPU: {torch.cuda.get_device_name(0)}")
+                except Exception as e:
+                    self.device = "cpu"
+                    log(f"WARNING: GPU not usable ({str(e).splitlines()[0][:120]}) – "
+                        "falling back to the CPU (very slow).")
+            else:
+                self.device = "cpu"
+                log("WARNING: No CUDA GPU found – separation runs on the CPU (very slow).")
+
+            MODEL_DIR.mkdir(exist_ok=True)
+            models = []
+            for name in model_files(hq):
+                path = MODEL_DIR / name
+                if not path.is_file():
+                    log(f"Downloading model (first use only): {name} …")
+                    download_file(MODEL_URL + name, path)
+                model = load_model(str(path))
+                model.to(self.device)
+                model.eval()
+                models.append(model)
+            self.models = models
+            self.hq = hq
+            self.samplerate = int(models[0].samplerate)
+            log(f"Model loaded ({'high quality, 3 checkpoints' if hq else 'standard'}).")
+
+    def separate(self, audio, on_progress, cancel_event):
+        """audio: numpy (samples, 2) float32 -> dict stem -> numpy (samples, 2)"""
+        import inspect
+        import numpy as np
+        import torch
+        from demucs.apply import apply_model
+
+        has_cb = "callback" in inspect.signature(apply_model).parameters
+        mix = torch.from_numpy(np.ascontiguousarray(audio.T)).unsqueeze(0).float()
+        n_models = len(self.models)
+        acc = None
+        for mi, model in enumerate(self.models):
+            if cancel_event.is_set():
+                raise Cancelled()
+            sr = model.samplerate
+            seg_len = int(sr * float(model.segment))
+            stride = max(1, int((1 - OVERLAP) * seg_len))
+            total = max(1, math.ceil((mix.shape[-1] + 0.25 * sr) / stride))
+            done = [0]
+
+            def cb(d, mi=mi, total=total, done=done):
+                if cancel_event.is_set():
+                    raise Cancelled()
+                if d.get("state") == "end":
+                    done[0] += 1
+                    on_progress((mi + min(1.0, done[0] / total)) / n_models)
+
+            kwargs = dict(shifts=1, overlap=OVERLAP, split=True, device=self.device)
+            if has_cb:
+                kwargs["callback"] = cb   # progress + cancel (demucs >= 4.1)
+            with torch.no_grad():
+                out = apply_model(model, mix, **kwargs)[0]
+            on_progress((mi + 1) / n_models)
+            out = out.cpu().numpy()
+            if acc is None:
+                acc = out
+            else:
+                acc += out
+            del out
+            if self.device == "cuda":
+                torch.cuda.empty_cache()
+        if n_models > 1:
+            acc /= n_models
+        return {name: acc[idx].T for name, idx in STEM_INDEX.items()}
+
+    def separate_file(self, src_wav, targets, on_progress, cancel_event):
+        """Separates a WAV in pieces (CHUNK_SEC, with context + crossfade) and streams the stems
+        into WAV files -> memory use stays the same for a 20-minute episode and a 3-hour movie.
+        targets: {stem: output path}"""
+        import numpy as np
+        import soundfile as sf
+
+        with sf.SoundFile(str(src_wav)) as f:
+            sr, total = f.samplerate, f.frames
+            chunk, pad, xf = int(CHUNK_SEC * sr), int(PAD_SEC * sr), int(XFADE_SEC * sr)
+            n = max(1, math.ceil(total / chunk))
+            fmt = "RF64" if total * 8 > 3.8e9 else "WAV"
+            outs = {s: sf.SoundFile(str(p), "w", sr, 2, subtype="FLOAT", format=fmt) for s, p in targets.items()}
+            try:
+                tail = None
+                for k in range(n):
+                    if cancel_event.is_set():
+                        raise Cancelled()
+                    c0, c1 = k * chunk, min(total, (k + 1) * chunk)
+                    r0, r1 = max(0, c0 - pad), min(total, c1 + pad)
+                    f.seek(r0)
+                    data = f.read(r1 - r0, dtype="float32", always_2d=True)
+                    if data.shape[1] == 1:
+                        data = np.repeat(data, 2, axis=1)
+                    elif data.shape[1] > 2:
+                        data = data[:, :2]
+                    res = self.separate(data, lambda x, k=k: on_progress((k + x) / n), cancel_event)
+                    nxt = {}
+                    for s in targets:
+                        y = res[s]
+                        core = np.array(y[c0 - r0:c1 - r0], dtype=np.float32)
+                        if tail is not None:
+                            m = min(xf, len(core), len(tail[s]))
+                            if m > 0:
+                                w = np.linspace(0.0, 1.0, m, dtype=np.float32)[:, None]
+                                core[:m] = tail[s][:m] * (1 - w) + core[:m] * w
+                        outs[s].write(core)
+                        nxt[s] = np.array(y[c1 - r0:c1 - r0 + xf], dtype=np.float32)
+                    tail = nxt if c1 < total else None
+                    del res, data
+                    on_progress((k + 1) / n)
+            finally:
+                for o in outs.values():
+                    o.close()
+        return sr
+
+
+def mix_wavs(paths, out, log=None):
+    """Adds WAV files block by block (two passes: peak, then write) -> no clipping, little memory."""
+    import numpy as np
+    import soundfile as sf
+
+    files = [sf.SoundFile(str(p)) for p in paths]
+    try:
+        sr = files[0].samplerate
+        n = min(f.frames for f in files)
+        block = sr * 30
+        peak = 0.0
+        for pos in range(0, n, block):
+            m = sum(f.read(min(block, n - pos), dtype="float32", always_2d=True) for f in files)
+            if m.size:
+                peak = max(peak, float(np.max(np.abs(m))))
+        gain = 0.999 / peak if peak > 0.999 else 1.0
+        if gain < 1.0 and log:
+            log(f"  Level lowered by {-20 * math.log10(gain):.1f} dB (avoided clipping)")
+        for f in files:
+            f.seek(0)
+        fmt = "RF64" if n * 8 > 3.8e9 else "WAV"
+        with sf.SoundFile(str(out), "w", sr, 2, subtype="FLOAT", format=fmt) as o:
+            for pos in range(0, n, block):
+                m = sum(f.read(min(block, n - pos), dtype="float32", always_2d=True) for f in files)
+                o.write(m * gain if gain < 1.0 else m)
+    finally:
+        for f in files:
+            f.close()
+    return out
+
+
+def ai_missing():
+    missing = [m for m in ("torch", "demucs", "numpy", "soundfile") if importlib.util.find_spec(m) is None]
+    if not TORCH_OK and "torch" not in missing:
+        missing.append("torch (import failed)")
+    return missing
+
+
+def video_mode_for(mode, info):
+    """Copy only works if the codec can go into a MOV as it is."""
+    if mode == "copy" and (info.get("vcodec") or "") not in COPY_OK:
+        return "prores2", f"{(info.get('vcodec') or '?').upper()} can't be copied into a MOV – using ProRes 422"
+    return mode, ""
+
+

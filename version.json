@@ -1,0 +1,16 @@
+{
+  "version": "3.0.0",
+  "file": "tfrog_rawprep.pyw",
+  "sha256": "0dbb60173140487101c94e0886d8f539a6ea28f76a73fb6dd16feac352ab89ce",
+  "notes": "RawPrep 3.0.0 - new name (formerly MOV Maker), cleaner window, your own colors, new icon, updates from GitHub",
+  "pip": [
+    "numpy",
+    "soundfile",
+    "demucs",
+    "PySide6"
+  ],
+  "extra": [
+    "icon.ico"
+  ],
+  "setup_sha256": "8ddbfa4a9299accc257c9d162ab7d428304954b2a6084a75e8d0f3062e1c409a"
+}

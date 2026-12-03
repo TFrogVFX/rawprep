@@ -1,0 +1,60 @@
+# ----------------------------------------------------------------------------
+# Logo (app icon, header mark): a timeline - three clips (picture, dialogue, the rest) and a playhead.
+# Plain QPainter vectors, so the .ico (tools/make_icon.py) and the header use the same drawing.
+# ----------------------------------------------------------------------------
+
+LOGO_COLORS = {"bg": "#0d0e10", "bg2": "#1b1d22", "line": "#2a2d34", "accent": "#c4f240",
+               "clip2": "#f2f2f0", "clip3": "#5f646e"}
+
+
+def paint_logo(p, rect, colors=None, plate=True):
+    """Draws the RawPrep mark into rect (square). colors: LOGO_COLORS keys; plate=False -> glyph only."""
+    from PySide6 import QtCore as _C, QtGui as _G
+    c = dict(LOGO_COLORS, **(colors or {}))
+    s = min(rect.width(), rect.height())
+    x0 = rect.x() + (rect.width() - s) / 2
+    y0 = rect.y() + (rect.height() - s) / 2
+    u = s / 100.0
+    p.save()
+    p.setRenderHint(_G.QPainter.RenderHint.Antialiasing)
+    if plate:
+        m = s * 0.06
+        path = _G.QPainterPath()
+        path.addRoundedRect(_C.QRectF(x0 + m, y0 + m, s - 2 * m, s - 2 * m), s * 0.23, s * 0.23)
+        g = _G.QLinearGradient(0, y0, 0, y0 + s)
+        g.setColorAt(0, _G.QColor(c["bg2"]))
+        g.setColorAt(1, _G.QColor(c["bg"]))
+        p.setPen(_G.QPen(_G.QColor(c["line"]), max(1.0, s / 90)))
+        p.setBrush(g)
+        p.drawPath(path)
+    else:   # glyph fills the rect a bit more
+        u = s / 76.0
+        x0 -= 12 * u
+        y0 -= 12 * u
+    p.setPen(_C.Qt.PenStyle.NoPen)
+
+    def bar(a, b, y, h, col):
+        p.setBrush(_G.QColor(col))
+        p.drawRoundedRect(_C.QRectF(x0 + a * u, y0 + (y - h / 2) * u, (b - a) * u, h * u), h * u / 2, h * u / 2)
+
+    bar(21, 58, 38, 11.5, c["accent"])
+    bar(33, 79, 53, 11.5, c["clip2"])
+    bar(21, 55, 68, 11.5, c["clip3"])
+    # playhead: line + rounded head
+    x, top, bot, w = 66.5, 30, 80, 3.4
+    p.setBrush(_G.QColor(c["accent"]))
+    p.drawRoundedRect(_C.QRectF(x0 + (x - w / 2) * u, y0 + top * u, w * u, (bot - top) * u), w * u / 2, w * u / 2)
+    head = _G.QPainterPath()
+    hw, ht = 7.0, 22.0
+    head.moveTo(x0 + (x - hw) * u, y0 + ht * u)
+    head.lineTo(x0 + (x + hw) * u, y0 + ht * u)
+    head.lineTo(x0 + (x + hw) * u, y0 + (ht + 6) * u)
+    head.lineTo(x0 + x * u, y0 + (ht + 12) * u)
+    head.lineTo(x0 + (x - hw) * u, y0 + (ht + 6) * u)
+    head.closeSubpath()
+    stroke = _G.QPainterPathStroker(_G.QPen(_G.QColor(c["accent"]), 3.2 * u, _C.Qt.PenStyle.SolidLine,
+                                            _C.Qt.PenCapStyle.RoundCap, _C.Qt.PenJoinStyle.RoundJoin))
+    p.drawPath(stroke.createStroke(head).united(head))
+    p.restore()
+
+

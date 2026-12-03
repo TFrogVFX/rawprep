@@ -1,0 +1,366 @@
+# ----------------------------------------------------------------------------
+# Updates (Python packages, AI models, FFmpeg)
+# ----------------------------------------------------------------------------
+
+def installed_version(pkg):
+    try:
+        import importlib.metadata as md
+        return md.version(pkg)
+    except Exception:
+        return None
+
+
+def ver_tuple(v):
+    return tuple(int(x) for x in re.findall(r"\d+", str(v or "").split("+")[0])[:4])
+
+
+def _get_json(url, timeout=12):
+    req = urllib.request.Request(url, headers={"User-Agent": f"tfrog-{APP_NAME}/{APP_VERSION}",
+                                               "Accept": "application/json"})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return json.loads(r.read().decode("utf-8"))
+
+
+def latest_pypi(pkg):
+    return _get_json(f"https://pypi.org/pypi/{pkg}/json")["info"]["version"]
+
+
+def torch_variant():
+    v = installed_version("torch") or ""
+    try:
+        import torch as _t
+        v = _t.__version__
+    except Exception:
+        pass
+    return v.split("+", 1)[1] if "+" in v else "cpu"
+
+
+def model_release():
+    """Latest release of the separation models on GitHub -> dict(tag, url, date, assets{name: size})."""
+    d = _get_json(f"https://api.github.com/repos/{MODEL_REPO}/releases/latest")
+    return {"tag": d.get("tag_name", ""), "url": d.get("html_url") or MODEL_PAGE,
+            "date": (d.get("published_at") or "")[:10],
+            "assets": {a["name"]: int(a.get("size") or 0) for a in d.get("assets", [])}}
+
+
+def model_state(sizes=None):
+    """-> [(file, 'ok' | 'missing' | 'damaged', local size, used for)]"""
+    out = []
+    for name in MODELS_HQ:
+        p = MODEL_DIR / name
+        size = p.stat().st_size if p.is_file() else 0
+        if not size:
+            st = "missing"
+        elif sizes and sizes.get(name) and sizes[name] != size:
+            st = "damaged"
+        else:
+            st = "ok"
+        out.append((name, st, size, "standard + high quality" if name in MODELS_FAST else "high quality"))
+    return out
+
+
+def ffmpeg_version():
+    try:
+        r = subprocess.run([FFMPEG, "-version"], capture_output=True, text=True, timeout=15,
+                           creationflags=CREATE_NO_WINDOW)
+        m = re.search(r"ffmpeg version (\S+)", r.stdout)
+        return m.group(1) if m else "?"
+    except Exception:
+        return None
+
+
+def check_updates():
+    """Everything the Updates page shows. Network errors are reported per item, never raised."""
+    res = {"time": time.time(), "packages": [], "models": None, "release": None, "errors": []}
+    variant = torch_variant()
+    for pkg in UPDATE_PACKAGES:
+        cur = installed_version(pkg)
+        row = {"name": pkg, "installed": cur, "latest": None, "update": False, "note": ""}
+        try:
+            row["latest"] = latest_pypi(pkg)
+        except Exception as e:
+            row["note"] = "could not check"
+            res["errors"].append(f"{pkg}: {e}")
+        if pkg == "torch":
+            row["note"] = row["note"] or ("GPU build " + variant if variant != "cpu" else "CPU build")
+            if variant in PINNED_TORCH:
+                row["note"] = f"{variant} – kept for your graphics card"
+                row["latest"] = row["latest"] and cur
+        if cur and row["latest"] and ver_tuple(row["latest"]) > ver_tuple(cur):
+            row["update"] = True
+        res["packages"].append(row)
+    try:
+        res["release"] = model_release()
+    except Exception as e:
+        res["errors"].append(f"models: {e}")
+    sizes = (res["release"] or {}).get("assets") if res["release"] and res["release"]["tag"] == MODEL_TAG else None
+    res["models"] = model_state(sizes)
+    res["ffmpeg"] = ffmpeg_version()
+    return res
+
+
+def updates_available(res):
+    if not res:
+        return False
+    rel = res.get("release")
+    return (any(p["update"] for p in res.get("packages", []))
+            or any(st == "damaged" for _, st, _, _ in res.get("models") or [])
+            or bool(rel and rel.get("tag") and rel["tag"] != MODEL_TAG))
+
+
+class UpdateCheckThread(QtCore.QThread):
+    result = Signal(object)
+
+    def run(self):
+        try:
+            self.result.emit(check_updates())
+        except Exception as e:
+            self.result.emit({"time": time.time(), "packages": [], "models": model_state(), "release": None,
+                              "errors": [str(e)]})
+
+
+class ModelDownloadThread(QtCore.QThread):
+    progress = Signal(str, float)     # text, fraction
+    finished_ok = Signal(bool, str)
+
+    def __init__(self, names, parent=None):
+        super().__init__(parent)
+        self.names = list(names)
+        self.cancel_event = threading.Event()
+
+    def run(self):
+        try:
+            for k, name in enumerate(self.names):
+                label = f"Downloading {name} ({k + 1}/{len(self.names)}) …"
+                self.progress.emit(label, 0.0)
+                download_file(MODEL_URL + name, MODEL_DIR / name,
+                              lambda f, label=label: self.progress.emit(label, f), self.cancel_event)
+            self.finished_ok.emit(True, f"{len(self.names)} model file(s) downloaded.")
+        except Cancelled:
+            self.finished_ok.emit(False, "Download cancelled.")
+        except Exception as e:
+            self.finished_ok.emit(False, f"Download failed: {e}")
+
+
+UPDATER_PY = r'''# RawPrep updater - started by the app, runs after the app has closed.
+import json, os, subprocess, sys, time
+
+cfg = json.load(open(sys.argv[1], encoding="utf-8"))
+
+
+def wait_pid(pid, timeout=120):
+    if os.name == "nt":
+        import ctypes
+        h = ctypes.windll.kernel32.OpenProcess(0x00100000, False, pid)   # SYNCHRONIZE
+        if h:
+            ctypes.windll.kernel32.WaitForSingleObject(h, int(timeout * 1000))
+            ctypes.windll.kernel32.CloseHandle(h)
+        return
+    t = time.time()
+    while time.time() - t < timeout:
+        try:
+            os.kill(pid, 0)
+        except OSError:
+            return
+        time.sleep(0.3)
+
+
+ok = True
+
+
+def run(args, label, must_succeed=True):
+    global ok
+    print()
+    print("== " + label)
+    sys.stdout.flush()
+    r = subprocess.call(args)
+    if r != 0 and must_succeed:
+        ok = False
+        print("   failed (exit code %d)" % r)
+    return r
+
+
+print("RawPrep - installing updates")
+print()
+print("Waiting for RawPrep to close ...")
+sys.stdout.flush()
+wait_pid(cfg["pid"])
+time.sleep(1)
+py = cfg["python"]
+pip = [py, "-m", "pip", "install", "--upgrade", "--disable-pip-version-check"]
+if cfg.get("torch"):
+    run(pip + ["torch", "--index-url", cfg["torch_index"]], "PyTorch (large download)")
+    v = subprocess.run([py, "-c", "import torch; print(torch.__version__.split('+')[0])"],
+                       capture_output=True, text=True).stdout.strip()
+    if v:
+        with open(cfg["constraints"], "w", encoding="ascii") as f:   # keep pip from swapping the GPU build
+            f.write("torch==%s\n" % v)
+if cfg.get("packages"):
+    args = pip + list(cfg["packages"])
+    if os.path.isfile(cfg["constraints"]):
+        args += ["-c", cfg["constraints"]]
+    if cfg.get("torch_index"):
+        args += ["--extra-index-url", cfg["torch_index"]]
+    run(args, "Python packages: " + ", ".join(cfg["packages"]))
+if cfg.get("ffmpeg"):
+    r = run(["winget", "upgrade", "-e", "--id", "Gyan.FFmpeg", "--silent", "--accept-source-agreements",
+             "--accept-package-agreements"], "FFmpeg", must_succeed=False)
+    if r != 0:
+        print("   (no newer FFmpeg, or winget could not update it)")
+print()
+print("All updates installed." if ok else "Finished with errors - see above. RawPrep still works with the old versions.")
+sys.stdout.flush()
+if cfg.get("restart"):
+    try:
+        subprocess.Popen([cfg["pythonw"], cfg["script"]], cwd=cfg["cwd"])
+    except OSError as e:
+        print("Could not restart RawPrep: %s" % e)
+if ok:
+    time.sleep(3)
+else:
+    input("Press Enter to close ...")
+'''
+
+
+def launch_updater(packages, torch_up=False, ffmpeg_up=False, restart=True):
+    """Writes updater.py + its settings and starts it in its own console window.
+    The caller has to quit the app right after (packages in use can't be replaced on Windows)."""
+    exe = Path(sys.executable)
+    py = exe.with_name("python.exe") if exe.name.lower() == "pythonw.exe" else exe
+    pyw = exe.with_name("pythonw.exe") if WIN else exe
+    variant = torch_variant()
+    cfg = {"pid": os.getpid(), "python": str(py), "pythonw": str(pyw if pyw.exists() else exe),
+           "script": str(Path(__file__).resolve()), "cwd": str(APP_DIR),
+           "packages": [p for p in packages if p != "torch"], "torch": bool(torch_up),
+           "torch_index": TORCH_INDEX + variant, "constraints": str(APP_DIR / "constraints.txt"),
+           "ffmpeg": bool(ffmpeg_up), "restart": bool(restart)}
+    upd = APP_DIR / "updater.py"
+    upd.write_text(UPDATER_PY, encoding="utf-8")
+    cfg_path = APP_DIR / "updater.json"
+    cfg_path.write_text(json.dumps(cfg, indent=1), encoding="utf-8")
+    return subprocess.Popen([str(py), "-I", str(upd), str(cfg_path)], cwd=str(APP_DIR),
+                            creationflags=CREATE_NEW_CONSOLE)
+
+
+
+
+# ----------------------------------------------------------------------------
+# App update from GitHub ("Update app": the newest RawPrep from github.com/TFrogVFX/rawprep)
+# ----------------------------------------------------------------------------
+
+def fetch_bytes(url, timeout=15.0, headers=None):
+    req = urllib.request.Request(url, headers={"User-Agent": f"tfrog-{APP_NAME}/{APP_VERSION}", **(headers or {})})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return r.read()
+
+
+def _latest_base(timeout=8.0):
+    """Raw address of the newest commit. 'main' itself comes through GitHub's cache, which can show the old
+    version for ~5 minutes after an update - the commit's own address is always right."""
+    if UPDATE_BASE != f"https://raw.githubusercontent.com/{UPDATE_REPO}/main/":
+        return UPDATE_BASE
+    try:
+        sha = fetch_bytes(f"https://api.github.com/repos/{UPDATE_REPO}/commits/main", timeout=timeout,
+                          headers={"Accept": "application/vnd.github.sha"}).decode("ascii", "replace").strip()
+        if re.fullmatch(r"[0-9a-f]{40}", sha):
+            return f"https://raw.githubusercontent.com/{UPDATE_REPO}/{sha}/"
+    except Exception:   # GitHub API limit / offline -> the normal address
+        pass
+    return UPDATE_BASE
+
+
+def check_app_update(timeout=15.0):
+    """version.json of the repo -> {'version', 'newer': bool, 'notes', 'base', ...}"""
+    base = _latest_base()
+    data = fetch_bytes(base + f"version.json?t={int(time.time())}", timeout=timeout)
+    info = json.loads(data.decode("utf-8-sig"))
+    info["newer"] = ver_tuple(info.get("version")) > ver_tuple(APP_VERSION)
+    info["base"] = base
+    return info
+
+
+def _console_python():
+    py = Path(sys.executable)
+    if py.name.lower() == "pythonw.exe" and py.with_name("python.exe").exists():
+        py = py.with_name("python.exe")
+    return py
+
+
+def install_app_update(info, script, on_status=None):
+    """Downloads the new app file, checks it (checksum + Python syntax), installs packages that are missing
+    (never upgrades - PyTorch keeps the build for this GPU), keeps the old file as .bak and puts the new one
+    in place. The app restarts afterwards."""
+    import hashlib
+    say = on_status or (lambda _t: None)
+    script = Path(script)
+    name = info.get("file") or "tfrog_rawprep.pyw"
+    if "/" in name or "\\" in name:
+        raise RuntimeError("Invalid update file name.")
+    base = info.get("base") or UPDATE_BASE
+    if not str(base).startswith(f"https://raw.githubusercontent.com/{UPDATE_REPO}/"):
+        base = UPDATE_BASE
+    say(f"Downloading RawPrep {info.get('version')} …")
+    data = fetch_bytes(base + f"{name}?t={int(time.time())}", timeout=60)
+    if info.get("sha256") and hashlib.sha256(data).hexdigest() != info["sha256"]:
+        raise RuntimeError("The download doesn't match the checksum – try again in a few minutes.")
+    compile(data.decode("utf-8"), name, "exec")         # never install a broken file
+    extra = {}
+    for f in info.get("extra") or []:
+        if isinstance(f, str) and re.fullmatch(r"[\w.-]+", f) and f != name:
+            try:
+                extra[f] = fetch_bytes(base + f, timeout=60)
+            except Exception:   # optional files (icon ...)
+                pass
+    pip = [x for x in info.get("pip") or [] if isinstance(x, str) and re.fullmatch(r"[\w.\[\],<>=!-]+", x)]
+    missing = [x for x in pip if installed_version(re.split(r"[\[<>=!]", x)[0]) is None]
+    if missing:
+        say("Installing " + ", ".join(missing) + " …")
+        args = [str(_console_python()), "-m", "pip", "install", "-q", "--disable-pip-version-check", *missing]
+        cons = APP_DIR / "constraints.txt"
+        if cons.is_file():
+            args += ["-c", str(cons)]
+        variant = torch_variant()
+        if variant != "cpu":
+            args += ["--extra-index-url", TORCH_INDEX + variant]
+        r = subprocess.run(args, capture_output=True, text=True, encoding="utf-8", errors="replace",
+                           creationflags=CREATE_NO_WINDOW)
+        if r.returncode != 0:
+            raise RuntimeError("Installing packages failed:\n" + (r.stderr or r.stdout).strip()[-500:])
+    if script.exists():
+        shutil.copyfile(script, script.with_name(script.name + ".bak"))
+    target = script.with_name(name)
+    tmp = target.with_name(name + ".new")
+    tmp.write_bytes(data)
+    os.replace(tmp, target)
+    for f, b in extra.items():
+        try:
+            (target.parent / f).write_bytes(b)
+        except OSError:
+            pass
+    return target
+
+
+class AppUpdateThread(QtCore.QThread):
+    """mode 'check' -> checked(info) | failed(msg); mode 'install' -> installed(path) | failed(msg)"""
+    checked = Signal(object)
+    installed = Signal(str)
+    failed = Signal(str)
+    status = Signal(str)
+
+    def __init__(self, mode, info=None, parent=None):
+        super().__init__(parent)
+        self.mode, self.info = mode, info
+
+    def run(self):
+        try:
+            if self.mode == "check":
+                self.checked.emit(check_app_update())
+            else:
+                self.installed.emit(str(install_app_update(self.info, Path(__file__).resolve(), self.status.emit)))
+        except Exception as e:
+            msg = str(e).strip() or e.__class__.__name__
+            if "HTTP Error 404" in msg:
+                msg = "nothing found on GitHub yet (404)."
+            elif "urlopen error" in msg or "timed out" in msg:
+                msg = "no connection to GitHub – are you online?"
+            self.failed.emit(msg)

@@ -1,0 +1,988 @@
+# ----------------------------------------------------------------------------
+# UI: theme
+# ----------------------------------------------------------------------------
+
+AA = QtGui.QPainter.RenderHint.Antialiasing
+SMOOTH = QtGui.QPainter.RenderHint.SmoothPixmapTransform
+
+
+def _rgb(h):
+    h = h.lstrip("#")
+    return tuple(int(h[i:i + 2], 16) for i in (0, 2, 4))
+
+
+def _lum(h):
+    def f(c):
+        c /= 255
+        return c / 12.92 if c <= 0.03928 else ((c + 0.055) / 1.055) ** 2.4
+    r, g, b = _rgb(h)
+    return 0.2126 * f(r) + 0.7152 * f(g) + 0.0722 * f(b)
+
+
+def _mix(a, b, t):
+    return "#%02x%02x%02x" % tuple(int(round(x + (y - x) * t)) for x, y in zip(_rgb(a), _rgb(b)))
+
+
+_HEX = re.compile(r"^#[0-9a-fA-F]{6}$")
+
+
+def valid_base(d):
+    """A full, valid set of the 6 base colors (or None)."""
+    if not isinstance(d, dict):
+        return None
+    out = {}
+    for k, _ in BASE_KEYS:
+        v = str(d.get(k) or "")
+        if not _HEX.match(v):
+            return None
+        out[k] = v.lower()
+    return out
+
+
+def theme_base(theme, custom=None):
+    if theme == CUSTOM_THEME and valid_base(custom):
+        return valid_base(custom)
+    return dict(THEMES.get(theme, THEMES[DEFAULT_THEME]))
+
+
+def theme_colors(theme, accent, custom=None):
+    """The full color set of the UI from the 6 base colors + the accent."""
+    c = theme_base(theme, custom)
+    if not _HEX.match(str(accent or "")):
+        accent = DEFAULT_ACCENT
+    dark = _lum(c["bg"]) < 0.25
+    c["dark"] = dark
+    c["panel2"] = _mix(c["panel"], c["text"], 0.05 if dark else 0.035)
+    c["border_hi"] = _mix(c["border"], c["text"], 0.13 if dark else 0.12)
+    c["accent"] = accent
+    c["accent_text"] = readable_on(accent, c["panel"])
+    c["on_accent"] = "#0b0b0c" if _lum(accent) > 0.35 else "#ffffff"
+    c["accent_hover"] = _mix(accent, "#ffffff" if dark else "#000000", 0.15)
+    c["accent_soft"] = _mix(c["panel"], accent, 0.14)
+    c["accent_line"] = _mix(c["panel"], accent, 0.45)
+    c["sel"] = _mix(c["field"], accent, 0.13)
+    c["hover"] = _mix(c["field"], c["text"], 0.04)
+    c["alt"] = _mix(c["field"], c["panel2"], 0.5)
+    c["video_bg"] = _mix(c["bg"], "#000000", 0.6) if dark else "#16181d"
+    c["warn"], c["err"] = WARN_COLOR, ERR_COLOR
+    return c
+
+
+def _contrast(a, b):
+    la, lb = _lum(a), _lum(b)
+    return (max(la, lb) + 0.05) / (min(la, lb) + 0.05)
+
+
+def readable_on(col, bg, need=3.2):
+    """col, made darker (light background) or lighter (dark background) until it can be read on bg."""
+    target = "#000000" if _lum(bg) > 0.4 else "#ffffff"
+    t = 0.0
+    out = col
+    while _contrast(out, bg) < need and t < 0.9:
+        t += 0.06
+        out = _mix(col, target, t)
+    return out
+
+
+def theme_code(base, accent):
+    """Short text to share a color set: rawprep-colors:bg,panel,field,border,text,muted,accent"""
+    return THEME_CODE_PREFIX + ",".join([base[k] for k, _ in BASE_KEYS] + [accent])
+
+
+def parse_theme_code(text):
+    """-> (base, accent) or None"""
+    t = str(text or "").strip()
+    if t.lower().startswith(THEME_CODE_PREFIX):
+        t = t[len(THEME_CODE_PREFIX):]
+    parts = [x.strip() for x in re.split(r"[,\s;]+", t) if x.strip()]
+    parts = [x if x.startswith("#") else "#" + x for x in parts]
+    if len(parts) != len(BASE_KEYS) + 1 or not all(_HEX.match(x) for x in parts):
+        return None
+    return {k: parts[i].lower() for i, (k, _) in enumerate(BASE_KEYS)}, parts[-1].lower()
+
+
+def _ui_file(name, svg):
+    d = APP_DIR / "ui"
+    p = d / name
+    try:
+        d.mkdir(parents=True, exist_ok=True)
+        if not p.exists():
+            p.write_text(svg, encoding="utf-8")
+    except OSError:
+        pass
+    return str(p).replace("\\", "/")
+
+
+def _arrow_svg(color):
+    return _ui_file(f"arrow_{color.lstrip('#')}.svg",
+                    '<svg xmlns="http://www.w3.org/2000/svg" width="10" height="6" viewBox="0 0 10 6">'
+                    f'<path d="M1 1l4 4 4-4" fill="none" stroke="{color}" stroke-width="1.6" '
+                    'stroke-linecap="round" stroke-linejoin="round"/></svg>')
+
+
+def _check_svg(color):
+    return _ui_file(f"check_{color.lstrip('#')}.svg",
+                    '<svg xmlns="http://www.w3.org/2000/svg" width="12" height="12" viewBox="0 0 12 12">'
+                    f'<path d="M2.5 6.2l2.4 2.4 4.6-5" fill="none" stroke="{color}" stroke-width="1.8" '
+                    'stroke-linecap="round" stroke-linejoin="round"/></svg>')
+
+
+def _switch_svg(on, track, knob):
+    name = f"switch_{'on' if on else 'off'}_{track.lstrip('#')}_{knob.lstrip('#')}.svg"
+    cx = 23 if on else 11
+    return _ui_file(name, '<svg xmlns="http://www.w3.org/2000/svg" width="34" height="22" viewBox="0 0 34 22">'
+                          f'<rect x="1" y="2" width="32" height="18" rx="9" fill="{track}"/>'
+                          f'<circle cx="{cx}" cy="11" r="6.5" fill="{knob}"/></svg>')
+
+
+def build_qss(c):
+    arrow = _arrow_svg(c["muted"])
+    check = _check_svg(c["on_accent"])
+    sw_on = _switch_svg(True, c["accent"], c["on_accent"])
+    sw_off = _switch_svg(False, c["border_hi"], c["text"])
+    sw_dis = _switch_svg(False, c["border"], c["muted"])
+    sw_on_dis = _switch_svg(True, c["accent_soft"], c["muted"])
+    mono = "'JetBrains Mono', 'Cascadia Mono', Consolas, monospace"
+    return f"""
+QWidget {{ color: {c['text']}; font-size: 13px; }}
+QMainWindow, QDialog, QWidget#root {{ background: {c['bg']}; }}
+QToolTip {{ background: {c['panel2']}; color: {c['text']}; border: 1px solid {c['border_hi']}; padding: 7px 10px;
+    border-radius: 8px; }}
+QFrame#card {{ background: {c['panel']}; border: 1px solid {c['border']}; border-radius: 14px; }}
+QFrame#card QWidget#cardInner, QScrollArea#side, QScrollArea#side > QWidget > QWidget {{ background: transparent; }}
+QFrame#statusbar {{ background: {c['panel']}; border: 1px solid {c['border']}; border-radius: 12px; }}
+QFrame#vline {{ background: {c['border']}; min-width: 1px; max-width: 1px; margin: 4px 2px; }}
+QFrame#hline {{ background: {c['border']}; min-height: 1px; max-height: 1px; }}
+QLabel {{ background: transparent; }}
+QLabel#title {{ font-size: 21px; font-weight: 800; letter-spacing: 0.2px; }}
+QLabel#tagline {{ color: {c['muted']}; font-size: 12px; }}
+QLabel#h2 {{ font-size: 18px; font-weight: 700; }}
+QLabel#sub {{ color: {c['muted']}; }}
+QLabel#section {{ color: {c['muted']}; font-size: 11px; font-weight: 700; letter-spacing: 1.2px; }}
+QLabel#count {{ color: {c['muted']}; font-size: 12px; background: {c['panel2']}; border-radius: 9px;
+    padding: 1px 8px; }}
+QLabel#muted, QLabel#field {{ color: {c['muted']}; }}
+QLabel#hint {{ color: {c['muted']}; font-size: 12px; }}
+QLabel#hint[state="warn"] {{ color: {c['warn']}; }}
+QLabel#hint[state="error"] {{ color: {c['err']}; }}
+QLabel#hint[state="ok"] {{ color: {c['accent_text']}; }}
+QLabel#info {{ color: {c['muted']}; font-size: 12px; }}
+QLabel#mono {{ color: {c['muted']}; font-family: {mono}; font-size: 12px; }}
+QLabel#state {{ color: {c['text']}; font-size: 12px; }}
+QLabel#brand {{ color: {c['border_hi']}; font-size: 10px; font-weight: 800; letter-spacing: 2.4px; }}
+QLabel#version {{ color: {c['border_hi']}; font-size: 11px; }}
+QLineEdit {{ background: {c['field']}; border: 1px solid {c['border']}; border-radius: 9px; padding: 7px 10px;
+    selection-background-color: {c['accent']}; selection-color: {c['on_accent']}; }}
+QLineEdit:hover {{ border-color: {c['border_hi']}; }}
+QLineEdit:focus {{ border-color: {c['accent']}; }}
+QLineEdit:disabled {{ color: {c['muted']}; }}
+QLineEdit#mono {{ font-family: {mono}; font-size: 12px; }}
+QComboBox {{ background: {c['field']}; border: 1px solid {c['border']}; border-radius: 9px; padding: 6px 10px; }}
+QComboBox:hover {{ border-color: {c['border_hi']}; }}
+QComboBox:focus, QComboBox:on {{ border-color: {c['accent']}; }}
+QComboBox:disabled {{ color: {c['muted']}; }}
+QComboBox::drop-down {{ border: none; width: 24px; }}
+QComboBox::down-arrow {{ image: url("{arrow}"); width: 10px; height: 6px; }}
+QComboBox QAbstractItemView {{ background: {c['panel2']}; border: 1px solid {c['border_hi']}; padding: 4px;
+    outline: none; selection-background-color: {c['accent']}; selection-color: {c['on_accent']}; }}
+QComboBox#cell {{ padding: 2px 8px; margin: 4px 8px 4px 0; border-radius: 7px; background: transparent;
+    border-color: {c['border']}; }}
+QComboBox#cell:hover {{ border-color: {c['border_hi']}; background: {c['panel2']}; }}
+QPushButton {{ background: {c['panel2']}; border: 1px solid {c['border']}; border-radius: 9px; padding: 7px 13px; }}
+QPushButton:hover {{ border-color: {c['border_hi']}; background: {c['hover']}; }}
+QPushButton:pressed {{ background: {c['border']}; }}
+QPushButton:disabled {{ color: {c['muted']}; border-color: {c['border']}; background: {c['panel']}; }}
+QPushButton#primary {{ background: {c['accent']}; color: {c['on_accent']}; border: none; border-radius: 11px;
+    padding: 12px 18px; font-size: 15px; font-weight: 800; }}
+QPushButton#primary:hover {{ background: {c['accent_hover']}; }}
+QPushButton#primary:disabled {{ background: {c['panel2']}; color: {c['muted']}; }}
+QPushButton#secondary {{ background: transparent; border: 1px solid {c['border']}; border-radius: 11px;
+    padding: 12px 16px; color: {c['muted']}; font-weight: 600; }}
+QPushButton#secondary:hover {{ border-color: {c['err']}; color: {c['err']}; }}
+QPushButton#secondary:disabled {{ color: {c['border_hi']}; border-color: {c['border']}; }}
+QPushButton#accent {{ background: {c['accent']}; color: {c['on_accent']}; border: none; font-weight: 700;
+    padding: 9px 14px; }}
+QPushButton#accent:hover {{ background: {c['accent_hover']}; }}
+QPushButton#accent:disabled {{ background: {c['panel2']}; color: {c['muted']}; }}
+QPushButton#soft {{ background: {c['accent_soft']}; color: {c['accent_text']}; border: 1px solid {c['accent_line']};
+    font-weight: 700; padding: 9px 14px; }}
+QPushButton#soft:hover {{ background: {c['accent']}; color: {c['on_accent']}; border-color: {c['accent']}; }}
+QPushButton#soft:disabled {{ background: {c['panel2']}; color: {c['muted']}; border-color: {c['border']}; }}
+QPushButton#add {{ background: {c['panel2']}; border: 1px solid {c['border']}; border-radius: 9px;
+    padding: 6px 12px 6px 9px; font-weight: 600; }}
+QPushButton#add:hover {{ border-color: {c['accent']}; color: {c['accent_text']}; }}
+QPushButton#ghost {{ background: transparent; border: none; color: {c['muted']}; padding: 6px 8px; }}
+QPushButton#ghost:hover {{ color: {c['text']}; }}
+QPushButton#ghost:disabled {{ color: {c['border_hi']}; }}
+QPushButton#ghost[state="update"] {{ color: {c['accent_text']}; font-weight: 700; }}
+QPushButton#ghost[state="new"] {{ background: {c['accent']}; color: {c['on_accent']}; border-radius: 9px;
+    padding: 5px 11px; font-weight: 700; }}
+QPushButton#iconbtn {{ background: transparent; border: 1px solid transparent; border-radius: 9px; padding: 6px 10px;
+    color: {c['muted']}; font-weight: 600; }}
+QPushButton#iconbtn:hover {{ background: {c['panel2']}; border-color: {c['border']}; color: {c['text']}; }}
+QPushButton#iconbtn[state="update"] {{ color: {c['accent_text']}; }}
+QPushButton#chip {{ background: transparent; border: 1px solid {c['border']}; border-radius: 11px;
+    padding: 3px 11px; font-size: 12px; min-height: 16px; color: {c['muted']}; }}
+QPushButton#chip:hover {{ border-color: {c['accent']}; color: {c['accent_text']}; }}
+QPushButton#chip:checked {{ background: {c['accent']}; color: {c['on_accent']}; border-color: {c['accent']}; }}
+QPushButton#chip:disabled {{ color: {c['border_hi']}; }}
+QPushButton#link {{ background: transparent; border: none; padding: 2px 5px; color: {c['text']}; font-size: 12px;
+    font-weight: 600; }}
+QPushButton#link:hover {{ color: {c['accent_text']}; }}
+QPushButton#link:disabled {{ color: {c['border_hi']}; }}
+QPushButton#stem {{ background: {c['field']}; border: 1px solid {c['border']}; border-radius: 10px;
+    padding: 9px 6px; color: {c['muted']}; font-weight: 600; }}
+QPushButton#stem:hover {{ border-color: {c['border_hi']}; color: {c['text']}; }}
+QPushButton#stem:checked {{ background: {c['accent_soft']}; border-color: {c['accent']}; color: {c['accent_text']}; }}
+QPushButton#stem:disabled {{ color: {c['border_hi']}; background: {c['panel']}; }}
+QPushButton#stem:checked:disabled {{ color: {c['muted']}; border-color: {c['border_hi']}; background: {c['panel2']}; }}
+QPushButton#chan {{ padding: 1px 0; min-width: 32px; max-width: 36px; font-size: 11px; border-radius: 6px;
+    background: transparent; color: {c['muted']}; border: 1px solid {c['border']}; font-weight: 600; }}
+QPushButton#chan:hover {{ border-color: {c['border_hi']}; color: {c['text']}; }}
+QPushButton#chan:checked {{ background: {c['accent_soft']}; color: {c['accent_text']}; border-color: {c['accent_line']}; }}
+QPushButton#chan:disabled {{ color: {c['border_hi']}; }}
+QPushButton#chan:checked:disabled {{ background: {c['panel2']}; color: {c['muted']}; border-color: {c['border']}; }}
+QPushButton#transport {{ padding: 0; min-width: 34px; max-width: 34px; min-height: 30px; max-height: 30px;
+    font-size: 13px; border-radius: 9px; }}
+QPushButton#swatch {{ border-radius: 15px; min-width: 24px; max-width: 24px; min-height: 24px; max-height: 24px;
+    padding: 0; border: 3px solid {c['bg']}; }}
+QPushButton#swatch:checked {{ border: 3px solid {c['text']}; }}
+QPushButton#swatch:hover {{ border: 3px solid {c['border_hi']}; }}
+QPushButton#swatch:checked:hover {{ border: 3px solid {c['text']}; }}
+QPushButton#colorbtn {{ text-align: left; padding: 6px 10px 6px 8px; background: {c['field']}; }}
+QToolButton#themecard {{ background: transparent; border: 2px solid transparent; border-radius: 12px; padding: 5px;
+    color: {c['muted']}; font-size: 12px; font-weight: 600; }}
+QToolButton#themecard:hover {{ border-color: {c['border_hi']}; color: {c['text']}; }}
+QToolButton#themecard:checked {{ border-color: {c['accent']}; color: {c['text']}; }}
+QScrollArea#plain, QScrollArea#plain > QWidget, QScrollArea#plain > QWidget > QWidget {{ background: transparent; }}
+QFrame#segmented {{ background: {c['field']}; border: 1px solid {c['border']}; border-radius: 10px; }}
+QFrame#segInd {{ background: {c['accent']}; border: none; border-radius: 7px; }}
+QPushButton#segBtn {{ background: transparent; border: none; color: {c['muted']}; padding: 6px 10px; font-weight: 600; }}
+QPushButton#segBtn:checked {{ color: {c['on_accent']}; }}
+QPushButton#segBtn:hover:!checked {{ color: {c['text']}; }}
+QPushButton#segBtn:disabled {{ color: {c['border_hi']}; }}
+QProgressBar {{ background: {c['border']}; border: none; border-radius: 2px; min-height: 4px; max-height: 4px; }}
+QProgressBar::chunk {{ background: {c['accent']}; border-radius: 2px; }}
+QPlainTextEdit {{ background: {c['field']}; border: 1px solid {c['border']}; border-radius: 12px; color: {c['muted']};
+    font-family: {mono}; font-size: 11px; padding: 6px; }}
+QCheckBox, QRadioButton {{ spacing: 9px; background: transparent; }}
+QCheckBox:disabled, QRadioButton:disabled {{ color: {c['muted']}; }}
+QCheckBox::indicator {{ width: 16px; height: 16px; border-radius: 5px; border: 1px solid {c['border_hi']};
+    background: {c['field']}; }}
+QCheckBox::indicator:hover {{ border-color: {c['accent']}; }}
+QCheckBox::indicator:checked {{ background: {c['accent']}; border-color: {c['accent']}; image: url("{check}"); }}
+QCheckBox::indicator:disabled {{ background: {c['panel']}; border-color: {c['border']}; }}
+QCheckBox::indicator:checked:disabled {{ background: {c['accent_soft']}; border-color: {c['border']}; }}
+QCheckBox#switch {{ spacing: 10px; font-weight: 700; }}
+QCheckBox#switch::indicator {{ width: 34px; height: 22px; border: none; border-radius: 0; background: transparent;
+    image: url("{sw_off}"); }}
+QCheckBox#switch::indicator:checked {{ image: url("{sw_on}"); background: transparent; }}
+QCheckBox#switch::indicator:disabled {{ image: url("{sw_dis}"); background: transparent; }}
+QCheckBox#switch::indicator:checked:disabled {{ image: url("{sw_on_dis}"); background: transparent; }}
+QRadioButton::indicator {{ width: 16px; height: 16px; border-radius: 9px; border: 1px solid {c['border_hi']};
+    background: {c['field']}; }}
+QRadioButton::indicator:hover {{ border-color: {c['accent']}; }}
+QRadioButton::indicator:checked {{ border: 1px solid {c['accent']}; background: qradialgradient(cx:0.5, cy:0.5,
+    radius:0.5, fx:0.5, fy:0.5, stop:0 {c['accent']}, stop:0.55 {c['accent']}, stop:0.6 {c['field']}, stop:1 {c['field']}); }}
+QTreeWidget {{ background: {c['field']}; border: 1px solid {c['border']}; border-radius: 12px;
+    alternate-background-color: {c['field']}; outline: none; }}
+QTreeWidget::item {{ padding: 3px 2px; border: none; border-bottom: 1px solid {c['panel2']}; }}
+QTreeWidget::item:selected {{ background: {c['sel']}; color: {c['text']}; }}
+QTreeWidget::item:hover:!selected {{ background: {c['hover']}; }}
+QTreeWidget::indicator {{ width: 15px; height: 15px; border-radius: 4px; border: 1px solid {c['border_hi']};
+    background: {c['field']}; }}
+QTreeWidget::indicator:checked {{ background: {c['accent']}; border-color: {c['accent']}; image: url("{check}"); }}
+QHeaderView {{ background: transparent; }}
+QHeaderView::section {{ background: {c['field']}; color: {c['muted']}; border: none;
+    border-bottom: 1px solid {c['border']}; padding: 8px 8px; font-size: 11px; font-weight: 700; }}
+QHeaderView::section:first {{ border-top-left-radius: 12px; }}
+QHeaderView::section:last {{ border-top-right-radius: 12px; }}
+QSplitter::handle {{ background: transparent; }}
+QSplitter::handle:vertical {{ height: 12px; }}
+QSlider::groove:horizontal {{ height: 4px; background: {c['border']}; border-radius: 2px; }}
+QSlider::sub-page:horizontal {{ background: {c['accent']}; border-radius: 2px; }}
+QSlider::handle:horizontal {{ background: {c['text']}; width: 12px; height: 12px; margin: -4px 0; border-radius: 6px; }}
+QSlider::handle:horizontal:hover {{ background: {c['accent']}; }}
+QTabWidget::pane {{ border: none; top: -1px; }}
+QTabBar::tab {{ background: transparent; color: {c['muted']}; padding: 8px 14px; margin-right: 4px;
+    border: none; border-bottom: 2px solid transparent; font-weight: 600; }}
+QTabBar::tab:selected {{ color: {c['text']}; border-bottom: 2px solid {c['accent']}; }}
+QTabBar::tab:hover:!selected {{ color: {c['text']}; }}
+QScrollArea {{ border: none; background: transparent; }}
+QScrollBar:vertical {{ background: transparent; width: 10px; margin: 4px 2px; }}
+QScrollBar::handle:vertical {{ background: {c['border_hi']}; border-radius: 3px; min-height: 30px; }}
+QScrollBar:horizontal {{ background: transparent; height: 10px; margin: 2px 4px; }}
+QScrollBar::handle:horizontal {{ background: {c['border_hi']}; border-radius: 3px; min-width: 30px; }}
+QScrollBar::add-line, QScrollBar::sub-line {{ height: 0; width: 0; }}
+QScrollBar::add-page, QScrollBar::sub-page {{ background: transparent; }}
+QMenu {{ background: {c['panel2']}; border: 1px solid {c['border_hi']}; border-radius: 10px; padding: 5px; }}
+QMenu::item {{ padding: 7px 18px 7px 12px; border-radius: 6px; }}
+QMenu::item:selected {{ background: {c['accent']}; color: {c['on_accent']}; }}
+QMessageBox QLabel {{ color: {c['text']}; }}
+"""
+
+
+def set_dark_titlebar(widget, dark):
+    if not WIN:
+        return
+    try:
+        import ctypes
+        hwnd = int(widget.winId())
+        val = ctypes.c_int(1 if dark else 0)
+        for attr in (20, 19):   # DWMWA_USE_IMMERSIVE_DARK_MODE (Win11 / older Win10)
+            if ctypes.windll.dwmapi.DwmSetWindowAttribute(hwnd, attr, ctypes.byref(val), ctypes.sizeof(val)) == 0:
+                break
+    except Exception:
+        pass
+
+
+def repolish(w):
+    w.style().unpolish(w)
+    w.style().polish(w)
+
+
+def set_state(w, state):
+    if w.property("state") != state:
+        w.setProperty("state", state)
+        repolish(w)
+
+
+# ----------------------------------------------------------------------------
+# UI: hover help
+# ----------------------------------------------------------------------------
+
+def _esc(t):
+    return str(t).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+
+def tip_html(title, text=""):
+    """Rich-text tooltip (wraps nicely instead of one endless line)."""
+    if not text:
+        return f"<div>{_esc(title)}</div>"
+    return f"<b>{_esc(title)}</b><br>{_esc(text)}"
+
+
+def tip(w, key_or_title, text=None):
+    if text is None and key_or_title in HELP:
+        title, text = HELP[key_or_title]
+    else:
+        title, text = key_or_title, text or ""
+    w.setToolTip(tip_html(title, text))
+    return w
+
+
+class TipFilter(QtCore.QObject):
+    """App-wide switch for the hover help (Settings)."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.enabled = True
+
+    def eventFilter(self, obj, ev):
+        return ev.type() == QtCore.QEvent.Type.ToolTip and not self.enabled
+
+
+# ----------------------------------------------------------------------------
+# UI: widgets
+# ----------------------------------------------------------------------------
+
+def section(text):
+    lbl = QtWidgets.QLabel(text.upper())
+    lbl.setObjectName("section")
+    return lbl
+
+
+def label(text, name=None):
+    lbl = QtWidgets.QLabel(text)
+    if name:
+        lbl.setObjectName(name)
+    return lbl
+
+
+def font_delta(f, px=0.0, bold=None):
+    """Copy of a font, px pixels bigger/smaller - works for fonts set in pixels (style sheet) or points."""
+    f = QtGui.QFont(f)
+    if f.pixelSize() > 0:
+        f.setPixelSize(max(7, int(round(f.pixelSize() + px))))
+    else:
+        f.setPointSizeF(max(5.5, f.pointSizeF() + px * 0.75))
+    if bold is not None:
+        f.setBold(bold)
+    return f
+
+
+def card(margins=(16, 14, 16, 16), spacing=10):
+    f = QtWidgets.QFrame()
+    f.setObjectName("card")
+    lay = QtWidgets.QVBoxLayout(f)
+    lay.setContentsMargins(*margins)
+    lay.setSpacing(spacing)
+    return f, lay
+
+
+def vline():
+    f = QtWidgets.QFrame()
+    f.setObjectName("vline")
+    return f
+
+
+def hline():
+    f = QtWidgets.QFrame()
+    f.setObjectName("hline")
+    return f
+
+
+def make_icon(kind, color, size=16):
+    """Small painted icons: disc (Blu-ray), film (file), file, folder, gear, dot, update."""
+    pm = QtGui.QPixmap(size * 2, size * 2)
+    pm.setDevicePixelRatio(2)
+    pm.fill(Qt.GlobalColor.transparent)
+    p = QtGui.QPainter(pm)
+    p.setRenderHint(AA)
+    col = QtGui.QColor(color)
+    pen = QtGui.QPen(col, 1.4)
+    pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+    pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+    p.setPen(pen)
+    s = float(size)
+    if kind == "disc":
+        r = QtCore.QRectF(1.5, 1.5, s - 3, s - 3)
+        p.drawEllipse(r)
+        p.drawEllipse(r.center(), 2.2, 2.2)
+        p.drawArc(r.adjusted(3, 3, -3, -3), 30 * 16, 60 * 16)
+    elif kind == "film":
+        r = QtCore.QRectF(2, 3, s - 4, s - 6)
+        p.drawRoundedRect(r, 2, 2)
+        for x in (r.left() + 3, r.right() - 3):
+            for y in (r.top() + 2.5, r.center().y(), r.bottom() - 2.5):
+                p.drawPoint(QtCore.QPointF(x, y))
+    elif kind == "file":
+        path = QtGui.QPainterPath()
+        path.moveTo(3.5, 1.5)
+        path.lineTo(s - 6, 1.5)
+        path.lineTo(s - 3, 4.5)
+        path.lineTo(s - 3, s - 1.5)
+        path.lineTo(3.5, s - 1.5)
+        path.closeSubpath()
+        p.drawPath(path)
+        tri = QtGui.QPainterPath()
+        tri.moveTo(s * 0.42, s * 0.40)
+        tri.lineTo(s * 0.68, s * 0.57)
+        tri.lineTo(s * 0.42, s * 0.74)
+        tri.closeSubpath()
+        p.setBrush(col)
+        p.drawPath(tri)
+    elif kind == "folder":
+        path = QtGui.QPainterPath()
+        path.moveTo(1.5, 3.5)
+        path.lineTo(6, 3.5)
+        path.lineTo(7.5, 5.2)
+        path.lineTo(s - 1.5, 5.2)
+        path.lineTo(s - 1.5, s - 2.5)
+        path.lineTo(1.5, s - 2.5)
+        path.closeSubpath()
+        p.drawPath(path)
+    elif kind == "gear":
+        c = QtCore.QPointF(s / 2, s / 2)
+        p.drawEllipse(c, s * 0.16, s * 0.16)
+        p.drawEllipse(c, s * 0.33, s * 0.33)
+        for k in range(8):
+            a = math.radians(k * 45)
+            p.drawLine(QtCore.QPointF(c.x() + math.cos(a) * s * 0.33, c.y() + math.sin(a) * s * 0.33),
+                       QtCore.QPointF(c.x() + math.cos(a) * s * 0.45, c.y() + math.sin(a) * s * 0.45))
+    elif kind == "dot":
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(col)
+        p.drawEllipse(QtCore.QPointF(s / 2, s / 2), s * 0.2, s * 0.2)
+    elif kind == "update":
+        p.drawArc(QtCore.QRectF(2.5, 2.5, s - 5, s - 5), 60 * 16, 270 * 16)
+        p.drawLine(QtCore.QPointF(s / 2, s * 0.32), QtCore.QPointF(s / 2, s * 0.68))
+        p.drawLine(QtCore.QPointF(s * 0.36, s * 0.55), QtCore.QPointF(s / 2, s * 0.68))
+        p.drawLine(QtCore.QPointF(s * 0.64, s * 0.55), QtCore.QPointF(s / 2, s * 0.68))
+    p.end()
+    return QtGui.QIcon(pm)
+
+
+class LogoMark(QtWidgets.QWidget):
+    """The RawPrep mark in the header - drawn in the current accent and panel colors."""
+
+    def __init__(self, size=38, parent=None):
+        super().__init__(parent)
+        self.setFixedSize(size, size)
+        self.colors = {}
+
+    def set_colors(self, c):
+        self.colors = {"bg": c["panel"], "bg2": c["panel2"], "line": c["border"], "accent": c["accent"],
+                       "clip2": c["text"], "clip3": c["border_hi"] if c["dark"] else c["muted"]}
+        self.update()
+
+    def paintEvent(self, _e):
+        p = QtGui.QPainter(self)
+        paint_logo(p, QtCore.QRectF(self.rect()), self.colors)
+        p.end()
+
+
+class Segmented(QtWidgets.QFrame):
+    """Segmented control with a sliding highlight."""
+    changed = Signal(str)
+
+    def __init__(self, items, parent=None):
+        super().__init__(parent)
+        self.setObjectName("segmented")
+        self._ind = QtWidgets.QFrame(self)
+        self._ind.setObjectName("segInd")
+        lay = QtWidgets.QHBoxLayout(self)
+        lay.setContentsMargins(3, 3, 3, 3)
+        lay.setSpacing(3)
+        self._btns = {}
+        for key, text in items:
+            b = QtWidgets.QPushButton(text)
+            b.setObjectName("segBtn")
+            b.setCheckable(True)
+            b.setCursor(Qt.CursorShape.PointingHandCursor)
+            b.clicked.connect(lambda _=False, k=key: self.set_value(k, animate=True, emit=True))
+            lay.addWidget(b, 1)
+            self._btns[key] = b
+        self._ind.lower()
+        self._value = items[0][0]
+        self._btns[self._value].setChecked(True)
+        self._anim = QtCore.QPropertyAnimation(self._ind, b"geometry", self)
+        self._anim.setDuration(220)
+        self._anim.setEasingCurve(QtCore.QEasingCurve.Type.OutCubic)
+
+    def value(self):
+        return self._value
+
+    def button(self, key):
+        return self._btns.get(key)
+
+    def set_tips(self, tips):
+        for k, v in tips.items():
+            if k in self._btns:
+                if isinstance(v, str):
+                    tip(self._btns[k], v)
+                else:
+                    tip(self._btns[k], v[0], v[1])
+
+    def set_value(self, key, animate=False, emit=False):
+        if key not in self._btns:
+            return
+        changed = key != self._value
+        self._value = key
+        for k, b in self._btns.items():
+            b.setChecked(k == key)
+        self._place(animate)
+        if emit and changed:
+            self.changed.emit(key)
+
+    def _place(self, animate):
+        target = self._btns[self._value].geometry()
+        if not target.isValid():
+            return
+        if animate and self.isVisible():
+            self._anim.stop()
+            self._anim.setStartValue(self._ind.geometry())
+            self._anim.setEndValue(target)
+            self._anim.start()
+        else:
+            self._ind.setGeometry(target)
+
+    def resizeEvent(self, e):
+        super().resizeEvent(e)
+        QtCore.QTimer.singleShot(0, lambda: self._place(False))
+
+    def showEvent(self, e):
+        super().showEvent(e)
+        QtCore.QTimer.singleShot(0, lambda: self._place(False))
+
+
+class PosterView(QtWidgets.QWidget):
+    """Video area when nothing plays: a still frame (aspect-fit), placeholder text, and a busy overlay
+    with spinner + progress while a preview is rendered."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.img = None
+        self.text = "No preview yet"
+        self.sub = ""
+        self.badge = ""
+        self.busy = None        # (text, fraction or -1)
+        self.c = theme_colors(DEFAULT_THEME, DEFAULT_ACCENT)
+        self._angle = 0
+        self._timer = QtCore.QTimer(self)
+        self._timer.setInterval(30)
+        self._timer.timeout.connect(self._spin)
+        self.setMinimumSize(320, 180)
+        self.setSizePolicy(QtWidgets.QSizePolicy.Policy.Expanding, QtWidgets.QSizePolicy.Policy.Expanding)
+
+    def set_colors(self, c):
+        self.c = c
+        self.update()
+
+    def set_image(self, data, badge=""):
+        img = QtGui.QImage()
+        if data and img.loadFromData(data):
+            self.img = img
+        else:
+            self.img = None
+        self.badge = badge
+        self.update()
+
+    def set_text(self, text, sub=""):
+        self.text, self.sub = text, sub
+        self.update()
+
+    def clear(self, text="No preview yet", sub=""):
+        self.img = None
+        self.badge = ""
+        self.set_text(text, sub)
+
+    def set_busy(self, text=None, frac=-1.0):
+        self.busy = (text, frac) if text else None
+        if self.busy and not self._timer.isActive():
+            self._timer.start()
+        elif not self.busy:
+            self._timer.stop()
+        self.update()
+
+    def _spin(self):
+        self._angle = (self._angle + 9) % 360
+        self.update()
+
+    def paintEvent(self, _e):
+        p = QtGui.QPainter(self)
+        p.setRenderHint(AA)
+        p.setRenderHint(SMOOTH)
+        r = QtCore.QRectF(self.rect())
+        path = QtGui.QPainterPath()
+        path.addRoundedRect(r, 12, 12)
+        p.setClipPath(path)
+        p.fillRect(r, QtGui.QColor(self.c["video_bg"]))
+        if self.img is not None:
+            s = self.img.size().scaled(self.size(), Qt.AspectRatioMode.KeepAspectRatio)
+            tgt = QtCore.QRectF((r.width() - s.width()) / 2, (r.height() - s.height()) / 2, s.width(), s.height())
+            p.drawImage(tgt, self.img)
+        else:
+            p.setPen(QtGui.QColor(self.c["muted"]))
+            f = font_delta(self.font(), 2)
+            p.setFont(f)
+            p.drawText(r.adjusted(20, 0, -20, -14 if self.sub else 0), Qt.AlignmentFlag.AlignCenter, self.text)
+            if self.sub:
+                f = font_delta(f, -3)
+                p.setFont(f)
+                p.drawText(r.adjusted(20, 34, -20, 0), Qt.AlignmentFlag.AlignCenter, self.sub)
+        if self.badge and self.img is not None:
+            f = font_delta(self.font(), -1, True)
+            p.setFont(f)
+            fm = QtGui.QFontMetrics(f)
+            w, h = fm.horizontalAdvance(self.badge) + 14, fm.height() + 6
+            br = QtCore.QRectF(r.right() - w - 10, r.bottom() - h - 10, w, h)
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QtGui.QColor(0, 0, 0, 170))
+            p.drawRoundedRect(br, 6, 6)
+            p.setPen(QtGui.QColor("#ffffff"))
+            p.drawText(br, Qt.AlignmentFlag.AlignCenter, self.badge)
+        if self.busy:
+            text, frac = self.busy
+            p.fillRect(r, QtGui.QColor(0, 0, 0, 150 if self.img is not None else 90))
+            cx, cy = r.center().x(), r.center().y() - 14
+            pen = QtGui.QPen(QtGui.QColor(255, 255, 255, 40), 4)
+            p.setPen(pen)
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.drawEllipse(QtCore.QPointF(cx, cy), 16, 16)
+            pen.setColor(QtGui.QColor(self.c["accent"]))
+            pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+            p.setPen(pen)
+            p.drawArc(QtCore.QRectF(cx - 16, cy - 16, 32, 32), -self._angle * 16, 100 * 16)
+            p.setPen(QtGui.QColor("#ffffff"))
+            f = self.font()
+            p.setFont(f)
+            p.drawText(QtCore.QRectF(r.left(), cy + 24, r.width(), 22), Qt.AlignmentFlag.AlignCenter, text)
+            if frac is not None and frac >= 0:
+                bw = min(220.0, r.width() * 0.5)
+                bar = QtCore.QRectF(cx - bw / 2, cy + 52, bw, 4)
+                p.setPen(Qt.PenStyle.NoPen)
+                p.setBrush(QtGui.QColor(255, 255, 255, 50))
+                p.drawRoundedRect(bar, 2, 2)
+                p.setBrush(QtGui.QColor(self.c["accent"]))
+                p.drawRoundedRect(QtCore.QRectF(bar.left(), bar.top(), bw * max(0.0, min(1.0, frac)), 4), 2, 2)
+        p.end()
+
+
+class Filmstrip(QtWidgets.QWidget):
+    """Timeline made of thumbnails. The bright box marks the part that the preview plays;
+    click or drag to move it. Shows the playhead while a clip plays."""
+    startChanged = Signal(float)
+    released = Signal(float)
+
+    N = 12
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.duration = 0.0
+        self.start = 0.0
+        self.length = 20.0
+        self.playhead = None
+        self.thumbs = [None] * self.N
+        self.hover_x = None
+        self.c = theme_colors(DEFAULT_THEME, DEFAULT_ACCENT)
+        self._drag = False
+        self.setMouseTracking(True)
+        self.setFixedHeight(66)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+
+    def set_colors(self, c):
+        self.c = c
+        self.update()
+
+    def reset(self, duration):
+        self.duration = max(0.0, float(duration or 0))
+        self.thumbs = [None] * self.N
+        self.playhead = None
+        self.start = min(self.start, max(0.0, self.duration - self.length))
+        self.update()
+
+    def set_thumb(self, i, data):
+        if 0 <= i < self.N and data:
+            img = QtGui.QImage()
+            if img.loadFromData(data):
+                self.thumbs[i] = img
+                self.update()
+
+    def thumb_times(self):
+        return [(i, (i + 0.5) / self.N * self.duration) for i in range(self.N)]
+
+    def set_window(self, start, length=None):
+        if length is not None:
+            self.length = float(length)
+        self.start = max(0.0, min(float(start), max(0.0, self.duration - self.length)))
+        self.update()
+
+    def set_playhead(self, t):
+        self.playhead = t
+        self.update()
+
+    def _inner(self):
+        return QtCore.QRectF(self.rect()).adjusted(1, 1, -1, -1)
+
+    def _x(self, t):
+        r = self._inner()
+        return r.left() + (t / self.duration * r.width() if self.duration else 0)
+
+    def _t(self, x):
+        r = self._inner()
+        return max(0.0, min(self.duration, (x - r.left()) / max(1.0, r.width()) * self.duration))
+
+    def _set_from_x(self, x):
+        if not self.duration:
+            return
+        t = self._t(x) - min(self.length, self.duration) / 2
+        self.set_window(t)
+        self.startChanged.emit(self.start)
+
+    def mousePressEvent(self, e):
+        if e.button() == Qt.MouseButton.LeftButton and self.isEnabled():
+            self._drag = True
+            self._set_from_x(e.position().x())
+
+    def mouseMoveEvent(self, e):
+        self.hover_x = e.position().x()
+        if self._drag:
+            self._set_from_x(self.hover_x)
+        self.update()
+
+    def mouseReleaseEvent(self, e):
+        if self._drag:
+            self._drag = False
+            self.released.emit(self.start)
+
+    def leaveEvent(self, _e):
+        self.hover_x = None
+        self.update()
+
+    def paintEvent(self, _e):
+        p = QtGui.QPainter(self)
+        p.setRenderHint(AA)
+        p.setRenderHint(SMOOTH)
+        r = self._inner()
+        path = QtGui.QPainterPath()
+        path.addRoundedRect(r, 9, 9)
+        p.setClipPath(path)
+        p.fillRect(r, QtGui.QColor(self.c["video_bg"]))
+        if self.duration:
+            sw = r.width() / self.N
+            for i, img in enumerate(self.thumbs):
+                slot = QtCore.QRectF(r.left() + i * sw, r.top(), sw + 0.5, r.height())
+                if img is None:
+                    p.fillRect(slot.adjusted(1, 1, -1, -1), QtGui.QColor(self.c["panel2"]))
+                    continue
+                s = img.size().scaled(slot.size().toSize(), Qt.AspectRatioMode.KeepAspectRatioByExpanding)
+                src = QtCore.QRectF((s.width() - slot.width()) / 2 * img.width() / s.width(),
+                                    (s.height() - slot.height()) / 2 * img.height() / s.height(),
+                                    slot.width() * img.width() / s.width(), slot.height() * img.height() / s.height())
+                p.drawImage(slot, img, src)
+            x0, x1 = self._x(self.start), self._x(min(self.duration, self.start + self.length))
+            x1 = max(x1, x0 + 4)
+            shade = QtGui.QColor(0, 0, 0, 150)
+            p.fillRect(QtCore.QRectF(r.left(), r.top(), x0 - r.left(), r.height()), shade)
+            p.fillRect(QtCore.QRectF(x1, r.top(), r.right() - x1, r.height()), shade)
+            p.setClipping(False)
+            pen = QtGui.QPen(QtGui.QColor(self.c["accent"]), 2.5)
+            p.setPen(pen)
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.drawRoundedRect(QtCore.QRectF(x0 + 1, r.top() + 1, x1 - x0 - 2, r.height() - 2), 6, 6)
+            if self.playhead is not None:
+                xp = self._x(self.playhead)
+                p.setPen(QtGui.QPen(QtGui.QColor("#ffffff"), 2))
+                p.drawLine(QtCore.QPointF(xp, r.top() + 3), QtCore.QPointF(xp, r.bottom() - 3))
+            label_t = self._t(self.hover_x) if self.hover_x is not None else self.start
+            txt = fmt_time(label_t)
+            f = font_delta(self.font(), -2, True)
+            p.setFont(f)
+            fm = QtGui.QFontMetrics(f)
+            w, h = fm.horizontalAdvance(txt) + 12, fm.height() + 4
+            xl = self.hover_x if self.hover_x is not None else x0
+            bx = max(r.left() + 2, min(r.right() - w - 2, xl - w / 2))
+            br = QtCore.QRectF(bx, r.top() + 4, w, h)
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QtGui.QColor(0, 0, 0, 185))
+            p.drawRoundedRect(br, 5, 5)
+            p.setPen(QtGui.QColor("#ffffff"))
+            p.drawText(br, Qt.AlignmentFlag.AlignCenter, txt)
+        else:
+            p.setPen(QtGui.QColor(self.c["muted"]))
+            p.drawText(r, Qt.AlignmentFlag.AlignCenter, "Timeline")
+        p.end()
+
+
+class DropTree(QtWidgets.QTreeWidget):
+    paths_dropped = Signal(list)
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setAcceptDrops(True)
+        self.viewport().setAcceptDrops(True)
+        self.setDropIndicatorShown(False)
+        self.empty_color = "#6b7078"
+        self.text_color = "#ececee"
+        self.line_color = "#272a31"
+        self.logo_colors = {}
+
+    def dragEnterEvent(self, e):
+        if e.mimeData().hasUrls():
+            e.acceptProposedAction()
+        else:
+            e.ignore()
+
+    def dragMoveEvent(self, e):
+        if e.mimeData().hasUrls():
+            e.acceptProposedAction()
+        else:
+            e.ignore()
+
+    def dropEvent(self, e):
+        paths = [u.toLocalFile() for u in e.mimeData().urls() if u.isLocalFile()]
+        if paths:
+            self.paths_dropped.emit(paths)
+        e.acceptProposedAction()
+
+    def paintEvent(self, e):
+        super().paintEvent(e)
+        if self.topLevelItemCount() == 0:
+            p = QtGui.QPainter(self.viewport())
+            p.setRenderHint(AA)
+            r = QtCore.QRectF(self.viewport().rect())
+            box = r.adjusted(14, 12, -14, -14)
+            if box.height() > 90:
+                pen = QtGui.QPen(QtGui.QColor(self.line_color), 1.2, Qt.PenStyle.DashLine)
+                pen.setDashPattern([4, 4])
+                p.setPen(pen)
+                p.setBrush(Qt.BrushStyle.NoBrush)
+                p.drawRoundedRect(box, 12, 12)
+            cy = r.center().y()
+            mk = QtCore.QRectF(r.center().x() - 20, cy - 52, 40, 40)
+            if box.height() > 150:
+                paint_logo(p, mk, self.logo_colors, plate=False)
+            p.setPen(QtGui.QColor(self.text_color))
+            f = font_delta(self.font(), 3, True)
+            p.setFont(f)
+            p.drawText(QtCore.QRectF(r.left(), cy - 6, r.width(), 26), Qt.AlignmentFlag.AlignCenter,
+                       "Drop your raws here")
+            f = font_delta(self.font(), -1, False)
+            p.setFont(f)
+            p.setPen(QtGui.QColor(self.empty_color))
+            p.drawText(QtCore.QRectF(r.left(), cy + 22, r.width(), 20), Qt.AlignmentFlag.AlignCenter,
+                       "Videos (MKV · MP4 · M2TS …), folders, or a Blu-ray folder with BDMV inside")
+            p.end()
+
+
+class ChannelChips(QtWidgets.QWidget):
+    """One toggle button per channel of the selected audio track."""
+    changed = Signal()
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.lay = QtWidgets.QHBoxLayout(self)
+        self.lay.setContentsMargins(0, 3, 4, 3)
+        self.lay.setSpacing(3)
+        self.names = []
+        self.buttons = []
+
+    def set_channels(self, names):
+        while self.lay.count():
+            item = self.lay.takeAt(0)
+            w = item.widget()
+            if w is not None:
+                w.hide()
+                w.setParent(None)
+                w.deleteLater()
+        self.names = list(names)
+        self.buttons = []
+        for n in self.names:
+            b = QtWidgets.QPushButton(ch_short(n))
+            b.setObjectName("chan")
+            b.setCheckable(True)
+            b.setChecked(True)
+            b.setCursor(Qt.CursorShape.PointingHandCursor)
+            tip(b, CH_LONG.get(n, "Channel") + f"  ({n})", "Click to leave this channel out (or back in).")
+            b.toggled.connect(self._on_toggle)
+            self.lay.addWidget(b)
+            self.buttons.append(b)
+        self.lay.addStretch(1)
+        self.changed.emit()
+
+    def _on_toggle(self, checked):
+        if not checked and not any(b.isChecked() for b in self.buttons):
+            btn = self.sender()
+            btn.blockSignals(True)
+            btn.setChecked(True)
+            btn.blockSignals(False)
+            return
+        self.changed.emit()
+
+    def selected(self):
+        return [i for i, b in enumerate(self.buttons) if b.isChecked()]
+
+    def all_selected(self):
+        return len(self.selected()) == len(self.buttons)
+
+    def selected_names(self):
+        return {self.names[i] for i in self.selected()}
+
+    def set_selected_names(self, names):
+        for b, n in zip(self.buttons, self.names):
+            b.blockSignals(True)
+            b.setChecked(n in names)
+            b.blockSignals(False)
+        if not self.selected():
+            for b in self.buttons:
+                b.blockSignals(True)
+                b.setChecked(True)
+                b.blockSignals(False)
+        self.changed.emit()
+
+    def set_locked(self, locked):
+        for b in self.buttons:
+            b.setEnabled(not locked)
+
+

@@ -1,0 +1,215 @@
+# -*- coding: utf-8 -*-
+"""
+RawPrep  (by tfrog - formerly MOV Maker / StemMOV)
+--------------------------------------------------
+Raws -> edit-ready MOVs: videos and Blu-ray folders (BDMV) to MOV for Premiere / After Effects,
+with the audio you need - the original channels, or dialogue / effects / music separated by AI
+(MVSEP CDX23 models, Demucs 4).
+
+Installed and started via "RawPrep.exe" (own Python environment in %LOCALAPPDATA%\\tfrog_rawprep).
+Source + updates: https://github.com/TFrogVFX/rawprep  (built from src/ with tools/build.py)
+"""
+
+import os
+import sys
+import re
+import json
+import math
+import time
+import shutil
+import tempfile
+import threading
+import traceback
+import subprocess
+import importlib.util
+import urllib.request
+from pathlib import Path
+
+APP_DIR = Path(__file__).resolve().parent
+LOG_PATH = APP_DIR / "rawprep.log"
+
+# pythonw.exe has no stdout/stderr -> write to a log file
+if sys.stdout is None or sys.stderr is None:
+    _logfile = open(LOG_PATH, "a", encoding="utf-8", buffering=1)
+    if sys.stdout is None:
+        sys.stdout = _logfile
+    if sys.stderr is None:
+        sys.stderr = _logfile
+
+# import torch BEFORE PySide6 (otherwise DLL errors around c10.dll on some Windows PCs)
+try:
+    import torch  # noqa: F401
+    TORCH_OK = True
+except Exception:
+    TORCH_OK = False
+
+from PySide6 import QtCore, QtGui, QtWidgets  # noqa: E402
+from PySide6.QtCore import Qt, Signal  # noqa: E402
+
+try:
+    from PySide6.QtMultimedia import QMediaPlayer, QAudioOutput
+    QTMM_OK = True
+except Exception:
+    QTMM_OK = False
+try:
+    from PySide6.QtMultimediaWidgets import QVideoWidget
+    QVW_OK = QTMM_OK
+except Exception:
+    QVW_OK = False
+
+
+# ----------------------------------------------------------------------------
+# Constants
+# ----------------------------------------------------------------------------
+
+APP_NAME = "RawPrep"
+APP_VERSION = "3.0.0"
+APP_TAGLINE = "Raws → edit-ready MOVs  ·  pick the audio you need, or split dialogue, effects and music with AI"
+ORG_NAME = "tfrog"
+SETTINGS_APP = "RawPrep"
+OLD_SETTINGS_APPS = ("MOVMaker", "StemMOV")   # settings of the old names are copied over once
+APP_ID = "tfrog.RawPrep"       # Windows AppUserModelID (own taskbar entry)
+WIN = os.name == "nt"
+
+UPDATE_REPO = "TFrogVFX/rawprep"     # "Update app" loads the newest version from this GitHub repo
+UPDATE_BASE = f"https://raw.githubusercontent.com/{UPDATE_REPO}/main/"
+REPO_PAGE = f"https://github.com/{UPDATE_REPO}"
+APP_CHECK_EVERY = 2 * 3600           # app update check: on start + every 2 hours
+
+VIDEO_EXTS = {".mkv", ".mp4", ".mov", ".m2ts", ".mts", ".ts", ".avi", ".webm", ".m4v", ".mpg", ".vob"}
+
+MODEL_DIR = APP_DIR / "models"
+MODEL_REPO = "ZFTurbo/MVSEP-CDX23-Cinematic-Sound-Demixing"
+MODEL_TAG = "v.1.0.0"
+MODEL_URL = f"https://github.com/{MODEL_REPO}/releases/download/{MODEL_TAG}/"
+MODEL_PAGE = f"https://github.com/{MODEL_REPO}/releases"
+MODELS_FAST = ["97d170e1-dbb4db15.th"]
+MODELS_HQ = ["97d170e1-a778de4a.th", "97d170e1-dbb4db15.th", "97d170e1-e41a5468.th"]
+OVERLAP = 0.8
+CHUNK_SEC = 300      # AI separation works on 5-minute pieces -> RAM stays small even for long movies
+PAD_SEC = 6.0        # context on both sides of a piece
+XFADE_SEC = 1.0      # crossfade between pieces
+
+SHORT_TITLE = 60.0   # Blu-ray titles shorter than this (menus, logos, trailers) are hidden by default
+
+# order of the model outputs (as in ZFTurbo's inference.py)
+STEM_INDEX = {"music": 0, "effect": 1, "dialog": 2}
+STEMS = [("dialog", "Dialogue"), ("effect", "Effects"), ("music", "Music")]
+STEM_LABEL = dict(STEMS)
+ALL_STEMS = {"dialog", "effect", "music"}
+
+VIDEO_MODES = [
+    ("copy", "Copy (no re-encode)"),
+    ("prores1", "ProRes 422 LT"),
+    ("prores2", "ProRes 422"),
+    ("prores3", "ProRes 422 HQ"),
+]
+COPY_OK = {"h264", "hevc", "prores", "mpeg2video", "mjpeg", "dnxhd"}   # can go into a MOV 1:1
+
+CREATE_NO_WINDOW = 0x08000000 if WIN else 0
+CREATE_NEW_CONSOLE = 0x00000010 if WIN else 0
+
+UPDATE_PACKAGES = ["torch", "demucs", "PySide6", "numpy", "soundfile"]
+PINNED_TORCH = ("cu126", "cu124", "cu121", "cu118")   # builds for older GPUs stay on their version
+UPDATE_EVERY = 7 * 86400
+TORCH_INDEX = "https://download.pytorch.org/whl/"
+
+# ---- appearance
+# the 6 colors you can set yourself (Settings -> Appearance -> Your colors); the rest is derived from them
+BASE_KEYS = [("bg", "Background"), ("panel", "Panels"), ("field", "Fields & lists"), ("border", "Lines"),
+             ("text", "Text"), ("muted", "Secondary text")]
+THEMES = {
+    "Dark": dict(bg="#0d0e10", panel="#15161a", field="#111216", border="#272a31", text="#ececee", muted="#8b8f99"),
+    "Graphite": dict(bg="#18191c", panel="#212226", field="#1a1b1e", border="#313339", text="#efeff1",
+                     muted="#9a9da6"),
+    "Black": dict(bg="#000000", panel="#0b0b0c", field="#060607", border="#1f2023", text="#f2f2f2", muted="#85888f"),
+    "Midnight": dict(bg="#0a0f1c", panel="#101829", field="#0c1323", border="#22304a", text="#e6ebf5",
+                     muted="#8792aa"),
+    "Forest": dict(bg="#0b100d", panel="#121a15", field="#0e1511", border="#223028", text="#e8efe9",
+                   muted="#86978b"),
+    "Light": dict(bg="#eef0f3", panel="#ffffff", field="#f7f8fa", border="#dcdfe5", text="#16181d", muted="#6b7280"),
+}
+CUSTOM_THEME = "Custom"
+ACCENTS = [("Lime", "#c4f240"), ("Mint", "#3ddc97"), ("Cyan", "#22d3ee"), ("Blue", "#4d8bff"),
+           ("Violet", "#a78bfa"), ("Pink", "#ff5fa2"), ("Red", "#ff4d4d"), ("Orange", "#ff9f43"),
+           ("Yellow", "#ffd43b")]
+DEFAULT_THEME = "Dark"
+DEFAULT_ACCENT = "#c4f240"
+THEME_CODE_PREFIX = "rawprep-colors:"
+WARN_COLOR = "#f0b429"
+ERR_COLOR = "#ff6b6b"
+
+LANG_NAMES = {"jpn": "Japanese", "eng": "English", "ger": "German", "deu": "German", "fre": "French",
+              "fra": "French", "spa": "Spanish", "ita": "Italian", "chi": "Chinese", "zho": "Chinese",
+              "kor": "Korean", "rus": "Russian", "por": "Portuguese", "und": "undefined"}
+
+# ---- hover help (Settings -> "Show help when hovering")
+HELP = {
+    "files": ("Add files", "Video files: MKV, MP4, MOV, M2TS, TS, … Several at once is fine."),
+    "folder": ("Add folder", "All videos in a folder. A Blu-ray folder (with BDMV inside) opens the "
+                             "title picker instead."),
+    "bluray": ("Add Blu-ray", "Pick a Blu-ray folder (disc root, BDMV, or a folder with DISC1, DISC2 …). "
+                              "You then choose which titles you want – menus and trailers are filtered out."),
+    "apply_all": ("Same audio for all", "Copies the audio track and channel selection of the selected row "
+                                            "to all other rows (matched by language)."),
+    "remove": ("Remove", "Removes the selected rows from the list (Del)."),
+    "clear": ("Clear list", "Removes everything from the list."),
+    "tree": ("Sources", "One row per file or Blu-ray title. Pick the audio track and the channels per row. "
+                        "Double-click the OUTPUT name to rename it."),
+    "ai": ("Use AI separation", "Splits the audio into dialogue, effects and music. "
+                                "Without it, the selected channels are just mixed – very fast."),
+    "dialog": ("Dialogue", "Voices."),
+    "effect": ("Effects", "Sound effects, ambience, foley."),
+    "music": ("Music", "Score and songs."),
+    "no_music": ("No music", "Dialogue + effects – the classic 'music removed' version."),
+    "dialog_only": ("Dialogue only", "Just the voices."),
+    "all": ("All", "Dialogue + effects + music."),
+    "mix": ("One track", "The chosen stems are mixed into a single stereo track."),
+    "sep": ("Separate tracks", "Every chosen stem becomes its own track in the MOV – "
+                               "mix them yourself in Premiere / After Effects."),
+    "hq": ("High quality", "Uses 3 models instead of 1 and averages them. Cleaner separation, "
+                           "about 3× slower. The 2 extra models are downloaded the first time (~ 0.5 GB)."),
+    "lang": ("Audio language", "Each row picks the first audio track in this language. "
+                               "You can still change it per row. Type any 3-letter code (jpn, ger, eng …)."),
+    "video": ("Video", "Copy keeps the picture 1:1 – fast, no quality loss. ProRes is smoother to edit in "
+                       "Premiere / After Effects but the files are much larger. Copy falls back to ProRes "
+                       "automatically if the video can't go into a MOV (e.g. VC-1)."),
+    "sr": ("Sample rate", "48 kHz is the video standard."),
+    "ch": ("Output channels", "Stereo or mono. 'Original' keeps e.g. 5.1 – only without AI and with all "
+                              "channels selected, otherwise stereo."),
+    "out": ("Output folder", "Where the MOV files are saved."),
+    "out_pick": ("Choose folder", "Pick the output folder."),
+    "out_open": ("Open", "Opens the output folder in Explorer."),
+    "pattern": ("File name", "{name} original name · {ep} E01 · {se} S01E01 · {idx} 01, 02 … · "
+                             "{ch} channels, e.g. C · {stems} e.g. dialog-effect, orig. "
+                             "Single rows can be renamed by double-clicking the OUTPUT column."),
+    "skip": ("Skip existing", "Files that already exist in the output folder are not created again."),
+    "keep": ("Keep stems", "Saves all three stems as WAV (_stems folder). Exporting another combination later "
+                           "then skips the AI. Needs about 1.5 GB per 25 minutes."),
+    "start": ("Start", "Creates a MOV for every row in the list."),
+    "cancel": ("Cancel", "Stops after the current step. Finished files are kept."),
+    "prev_src": ("Preview source", "Which row the preview uses (same as selecting it in the list)."),
+    "prev_track": ("Audio track", "The audio track of this row."),
+    "strip": ("Timeline", "Click or drag to choose where the preview starts. The bright box is the part "
+                          "that will be played."),
+    "prev_len": ("Length", "How long the preview clip is."),
+    "prev_video": ("With video", "Plays the picture too. Without it the preview is ready faster."),
+    "prev_loop": ("Loop", "Plays the clip again and again."),
+    "mode_sel": ("Channels", "The selected channels of this row, without AI – exactly what goes into the "
+                             "AI (or the MOV, when AI is off)."),
+    "mode_res": ("Result", "How the MOV will sound with the current settings, incl. AI separation. "
+                           "Use A/B to compare it with the original while playing."),
+    "listen": ("Preview", "Renders a short clip at the chosen position and plays it (Space)."),
+    "solo": ("Solo channel", "Listen to a single channel – handy to find the dialogue channel (usually C)."),
+    "play": ("Play / pause", "Space"),
+    "stop": ("Stop", ""),
+    "ab": ("A/B", "Switches between the AI result and the original while the clip keeps playing."),
+    "vol": ("Volume", ""),
+    "details": ("Details", "Shows the full log."),
+    "settings": ("Settings", "Colors, hover help and updates."),
+    "updates_dot": ("Updates available", "Open Settings → Updates."),
+    "app_update": ("Update app", f"Loads the newest version of RawPrep from github.com/{UPDATE_REPO} and restarts. "
+                                 "Your settings, models and files stay."),
+}
+
+

@@ -1,0 +1,1818 @@
+# ----------------------------------------------------------------------------
+# UI: main window
+# ----------------------------------------------------------------------------
+
+def migrate_settings(s):
+    """Settings of MOV Maker / StemMOV (theme, folders, options) are copied over once."""
+    try:
+        if s.allKeys():
+            return
+        for old in OLD_SETTINGS_APPS:
+            o = QtCore.QSettings(ORG_NAME, old)
+            keys = [k for k in o.allKeys() if k not in ("update_result", "last_update_check")]
+            if keys:
+                for k in keys:
+                    s.setValue(k, o.value(k))
+                s.setValue("migrated_from", old)
+                s.sync()
+                return
+    except Exception as e:
+        write_log_file(f"Settings migration failed: {e}")
+
+
+class MainWindow(QtWidgets.QMainWindow):
+    C_FILE, C_LEN, C_AUDIO, C_CH, C_OUT, C_STATUS = range(6)
+
+    def __init__(self):
+        super().__init__()
+        self.settings = QtCore.QSettings(ORG_NAME, SETTINGS_APP)
+        migrate_settings(self.settings)
+        self.setWindowTitle(APP_NAME)
+        icon = APP_DIR / "icon.ico"
+        if icon.is_file():
+            self.setWindowIcon(QtGui.QIcon(str(icon)))
+        self.resize(1500, 960)
+        self.setMinimumSize(1180, 760)
+
+        self.items = {}            # key -> QTreeWidgetItem
+        self.infos = {}            # key -> probe info
+        self.sources = {}          # key -> source dict
+        self.probe_threads = []
+        self.scan_threads = []
+        self.worker = None
+        self.separator = Separator()
+        self.preview_threads = []
+        self.frame_threads = []
+        self._prev_req = 0
+        self._frame_req = 0
+        self._ffplay = None
+        self._strip_cache = {}     # key -> {i: jpeg}
+        self._strip_key = None
+        self._prev_key = None
+        self._names_busy = False
+        self.update_result = None
+        self.session_dir = Path(tempfile.mkdtemp(prefix="rawprep_"))
+        self.prev_dir = self.session_dir / "preview"
+        self.list_dir = self.session_dir / "lists"
+        self.prev_dir.mkdir(parents=True, exist_ok=True)
+        self.list_dir.mkdir(parents=True, exist_ok=True)
+        self.player = None
+        self.audio_out = None
+
+        self.tip_filter = TipFilter(self)
+        self.tip_filter.enabled = self.settings.value("tooltips", "true") == "true"
+        QtWidgets.QApplication.instance().installEventFilter(self.tip_filter)
+        try:
+            self.custom = valid_base(json.loads(self.settings.value("custom_colors", "") or "null"))
+        except (TypeError, ValueError):
+            self.custom = None
+        self.theme = self.settings.value("theme", DEFAULT_THEME)
+        if self.theme not in THEMES and not (self.theme == CUSTOM_THEME and self.custom):
+            self.theme = DEFAULT_THEME
+        self.accent = self.settings.value("accent", DEFAULT_ACCENT) or DEFAULT_ACCENT
+        self.c = theme_colors(self.theme, self.accent, self.custom)
+        self.app_update = None          # info of a newer app version on GitHub
+        self._app_threads = []
+
+        self._poster_timer = QtCore.QTimer(self)
+        self._poster_timer.setSingleShot(True)
+        self._poster_timer.setInterval(140)
+        self._poster_timer.timeout.connect(self._grab_poster)
+
+        self._build_ui()
+        self.apply_theme(self.theme, self.accent, save=False)
+        self._load_settings()
+        self._update_mode_hint()
+        self._refresh_names()
+        self._update_buttons()
+        self._load_update_result()
+
+        if not FFMPEG or not FFPROBE:
+            self.log("ERROR: ffmpeg/ffprobe not found. Run the RawPrep setup again, or put ffmpeg.exe "
+                     "and ffprobe.exe into the app folder.")
+        QtCore.QTimer.singleShot(5000, self._auto_update_check)
+        self._app_timer = QtCore.QTimer(self)
+        self._app_timer.setInterval(APP_CHECK_EVERY * 1000)
+        self._app_timer.timeout.connect(lambda: self._check_app_update(manual=False))
+        if self.settings.value("auto_app_update", "true") == "true":
+            QtCore.QTimer.singleShot(2500, lambda: self._check_app_update(manual=False))
+            self._app_timer.start()
+
+    # ------------------------------------------------------------------ layout
+    def _build_ui(self):
+        root = QtWidgets.QWidget()
+        root.setObjectName("root")
+        self.setCentralWidget(root)
+        v = QtWidgets.QVBoxLayout(root)
+        v.setContentsMargins(20, 14, 20, 8)
+        v.setSpacing(12)
+
+        # ---- header: mark + name, settings on the right
+        head = QtWidgets.QHBoxLayout()
+        head.setSpacing(12)
+        self.logo = LogoMark(40)
+        head.addWidget(self.logo, 0, Qt.AlignmentFlag.AlignVCenter)
+        tl = QtWidgets.QVBoxLayout()
+        tl.setSpacing(0)
+        tl.addWidget(label(APP_NAME, "title"))
+        tl.addWidget(label(APP_TAGLINE, "tagline"))
+        head.addLayout(tl)
+        head.addStretch(1)
+        self.btn_settings = tip(QtWidgets.QPushButton("Settings"), "settings")
+        self.btn_settings.setObjectName("iconbtn")
+        self.btn_settings.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_settings.clicked.connect(lambda: self._open_settings())
+        head.addWidget(self.btn_settings, 0, Qt.AlignmentFlag.AlignVCenter)
+        v.addLayout(head)
+
+        body = QtWidgets.QHBoxLayout()
+        body.setSpacing(14)
+        v.addLayout(body, 1)
+        left = QtWidgets.QVBoxLayout()
+        left.setSpacing(10)
+        body.addLayout(left, 1)
+
+        # ---- sources
+        src_card, sl = card((14, 12, 14, 12), 10)
+        bar = QtWidgets.QHBoxLayout()
+        bar.setSpacing(6)
+        bar.addWidget(section("Sources"))
+        bar.addSpacing(4)
+        self.lbl_count = label("", "count")
+        self.lbl_count.hide()
+        bar.addWidget(self.lbl_count)
+        bar.addStretch(1)
+        self.btn_add_files = tip(QtWidgets.QPushButton("Files"), "files")
+        self.btn_add_folder = tip(QtWidgets.QPushButton("Folder"), "folder")
+        self.btn_add_bd = tip(QtWidgets.QPushButton("Blu-ray"), "bluray")
+        for b in (self.btn_add_files, self.btn_add_folder, self.btn_add_bd):
+            b.setObjectName("add")
+            b.setCursor(Qt.CursorShape.PointingHandCursor)
+            bar.addWidget(b)
+        sl.addLayout(bar)
+
+        self.tree = DropTree()
+        self.tree.setColumnCount(6)
+        self.tree.setHeaderLabels(["SOURCE", "LENGTH", "AUDIO TRACK", "CHANNELS", "OUTPUT", "STATUS"])
+        self.tree.setRootIsDecorated(False)
+        self.tree.setTextElideMode(Qt.TextElideMode.ElideMiddle)
+        self.tree.setAlternatingRowColors(False)
+        self.tree.setUniformRowHeights(True)
+        self.tree.setEditTriggers(QtWidgets.QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.tree.setSelectionMode(QtWidgets.QAbstractItemView.SelectionMode.ExtendedSelection)
+        self.tree.setIconSize(QtCore.QSize(16, 16))
+        tip(self.tree, "tree")
+        hdr = self.tree.header()
+        hdr.setStretchLastSection(False)
+        hdr.setSectionResizeMode(self.C_FILE, QtWidgets.QHeaderView.ResizeMode.Stretch)
+        for col, w in ((self.C_LEN, 62), (self.C_AUDIO, 215), (self.C_CH, 232), (self.C_OUT, 205), (self.C_STATUS, 104)):
+            hdr.setSectionResizeMode(col, QtWidgets.QHeaderView.ResizeMode.Interactive)
+            self.tree.setColumnWidth(col, w)
+        hdr.model().setHeaderData(self.C_OUT, Qt.Orientation.Horizontal,
+                                  tip_html("Output", "Double-click a name to rename that file."), Qt.ItemDataRole.ToolTipRole)
+        sl.addWidget(self.tree, 1)
+
+        lb = QtWidgets.QHBoxLayout()
+        lb.setSpacing(6)
+        lb.addWidget(label("Audio language", "field"))
+        self.cmb_lang = tip(QtWidgets.QComboBox(), "lang")
+        self.cmb_lang.setEditable(True)
+        self.cmb_lang.addItems(["jpn", "ger", "eng", "und"])
+        self.cmb_lang.setFixedWidth(92)
+        lb.addWidget(self.cmb_lang)
+        lb.addStretch(1)
+        self.btn_apply_all = tip(QtWidgets.QPushButton("Same audio for all"), "apply_all")
+        self.btn_remove = tip(QtWidgets.QPushButton("Remove"), "remove")
+        self.btn_clear = tip(QtWidgets.QPushButton("Clear list"), "clear")
+        for i, b in enumerate((self.btn_apply_all, self.btn_remove, self.btn_clear)):
+            if i:
+                lb.addWidget(vline())
+            b.setObjectName("ghost")
+            b.setCursor(Qt.CursorShape.PointingHandCursor)
+            lb.addWidget(b)
+        sl.addLayout(lb)
+
+        # ---- preview
+        pv_card, pl = card((14, 12, 14, 12), 10)
+        ph = QtWidgets.QHBoxLayout()
+        ph.addWidget(section("Preview"))
+        ph.addSpacing(10)
+        self.lbl_prev_state = label("Select a row, pick a spot on the timeline, then press Play preview.", "hint")
+        ph.addWidget(self.lbl_prev_state, 1)
+        pl.addLayout(ph)
+
+        prow = QtWidgets.QHBoxLayout()
+        prow.setSpacing(16)
+        self.video_stack = QtWidgets.QStackedWidget()
+        self.video_stack.setMinimumSize(400, 225)
+        self.video_stack.setSizePolicy(QtWidgets.QSizePolicy.Policy.Expanding, QtWidgets.QSizePolicy.Policy.Expanding)
+        self.poster = PosterView()
+        self.video_stack.addWidget(self.poster)
+        self.video_widget = None
+        if QVW_OK:
+            try:
+                self.video_widget = QVideoWidget()
+                self.video_widget.setStyleSheet("background: #000;")
+                self.video_stack.addWidget(self.video_widget)
+            except Exception:
+                self.video_widget = None
+        prow.addWidget(self.video_stack, 3)
+
+        ctl_w = QtWidgets.QWidget()
+        ctl_w.setMinimumWidth(310)
+        ctl_w.setMaximumWidth(400)
+        ctl = QtWidgets.QVBoxLayout(ctl_w)
+        ctl.setContentsMargins(0, 0, 0, 0)
+        ctl.setSpacing(9)
+        g = QtWidgets.QGridLayout()
+        g.setHorizontalSpacing(10)
+        g.setVerticalSpacing(7)
+        self.cmb_prev_file = tip(QtWidgets.QComboBox(), "prev_src")
+        self.cmb_prev_track = tip(QtWidgets.QComboBox(), "prev_track")
+        for cmb in (self.cmb_prev_file, self.cmb_prev_track):
+            cmb.setSizeAdjustPolicy(QtWidgets.QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+            cmb.setMinimumContentsLength(16)
+        g.addWidget(label("Source", "field"), 0, 0)
+        g.addWidget(self.cmb_prev_file, 0, 1)
+        g.addWidget(label("Audio", "field"), 1, 0)
+        g.addWidget(self.cmb_prev_track, 1, 1)
+        self.seg_mode = Segmented([("sel", "Channels"), ("result", "Result")])
+        self.seg_mode.set_tips({"sel": HELP["mode_sel"], "result": HELP["mode_res"]})
+        g.addWidget(label("Listen to", "field"), 2, 0)
+        g.addWidget(self.seg_mode, 2, 1)
+        g.setColumnStretch(1, 1)
+        ctl.addLayout(g)
+        self.lbl_src_info = label("", "info")
+        self.lbl_src_info.setWordWrap(True)
+        ctl.addWidget(self.lbl_src_info)
+        solo = QtWidgets.QHBoxLayout()
+        solo.setSpacing(4)
+        solo.addWidget(label("Solo", "field"))
+        solo.addSpacing(6)
+        self.prev_solo_box = QtWidgets.QHBoxLayout()
+        self.prev_solo_box.setSpacing(4)
+        self.prev_solo_btns = []
+        solo.addLayout(self.prev_solo_box)
+        solo.addStretch(1)
+        ctl.addLayout(solo)
+        orow = QtWidgets.QHBoxLayout()
+        self.cmb_prev_len = tip(QtWidgets.QComboBox(), "prev_len")
+        for sec in (10, 20, 30, 60):
+            self.cmb_prev_len.addItem(f"{sec} s", sec)
+        self.cmb_prev_len.setCurrentIndex(1)
+        self.cb_prev_video = tip(QtWidgets.QCheckBox("Video"), "prev_video")
+        self.cb_prev_video.setChecked(True)
+        self.cb_prev_video.setEnabled(bool(self.video_widget is not None or FFPLAY))
+        self.cb_prev_loop = tip(QtWidgets.QCheckBox("Loop"), "prev_loop")
+        orow.addWidget(label("Length", "field"))
+        orow.addWidget(self.cmb_prev_len)
+        orow.addSpacing(8)
+        orow.addWidget(self.cb_prev_video)
+        orow.addWidget(self.cb_prev_loop)
+        orow.addStretch(1)
+        ctl.addLayout(orow)
+        ctl.addStretch(1)
+        self.btn_listen = tip(QtWidgets.QPushButton("▶   Play preview"), "listen")
+        self.btn_listen.setObjectName("soft")
+        self.btn_listen.setCursor(Qt.CursorShape.PointingHandCursor)
+        ctl.addWidget(self.btn_listen)
+        prow.addWidget(ctl_w, 2)
+        pl.addLayout(prow, 1)
+
+        self.strip = tip(Filmstrip(), "strip")
+        pl.addWidget(self.strip)
+
+        trow = QtWidgets.QHBoxLayout()
+        trow.setSpacing(6)
+        self.btn_prev_play = tip(QtWidgets.QPushButton("▶"), "play")
+        self.btn_prev_stop = tip(QtWidgets.QPushButton("■"), "stop")
+        for b in (self.btn_prev_play, self.btn_prev_stop):
+            b.setObjectName("transport")
+            b.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.sl_clip = QtWidgets.QSlider(Qt.Orientation.Horizontal)
+        self.sl_clip.setRange(0, 0)
+        self.lbl_clip = label("–:–– / –:––", "mono")
+        self.seg_ab = Segmented([("0", "Result"), ("1", "Original")])
+        self.seg_ab.set_tips({"0": HELP["ab"], "1": HELP["ab"]})
+        self.seg_ab.setFixedWidth(170)
+        self.seg_ab.hide()
+        self.sl_vol = tip(QtWidgets.QSlider(Qt.Orientation.Horizontal), "vol")
+        self.sl_vol.setRange(0, 100)
+        self.sl_vol.setValue(80)
+        self.sl_vol.setFixedWidth(80)
+        trow.addWidget(self.btn_prev_play)
+        trow.addWidget(self.btn_prev_stop)
+        trow.addSpacing(4)
+        trow.addWidget(self.sl_clip, 1)
+        trow.addWidget(self.lbl_clip)
+        trow.addSpacing(6)
+        trow.addWidget(self.seg_ab)
+        trow.addSpacing(6)
+        trow.addWidget(label("Vol", "field"))
+        trow.addWidget(self.sl_vol)
+        pl.addLayout(trow)
+
+        self.split = QtWidgets.QSplitter(Qt.Orientation.Vertical)
+        self.split.addWidget(src_card)
+        self.split.addWidget(pv_card)
+        self.split.setChildrenCollapsible(False)
+        self.split.setStretchFactor(0, 1)
+        self.split.setStretchFactor(1, 1)
+        self.split.setSizes([300, 470])
+        left.addWidget(self.split, 1)
+
+        # ---- status bar: what happens, progress, details
+        sb = QtWidgets.QFrame()
+        sb.setObjectName("statusbar")
+        srow = QtWidgets.QHBoxLayout(sb)
+        srow.setContentsMargins(12, 7, 8, 7)
+        srow.setSpacing(10)
+        self.lbl_state = label("Ready.", "state")
+        self.lbl_state.setMinimumWidth(120)
+        self.lbl_state.setSizePolicy(QtWidgets.QSizePolicy.Policy.Ignored, QtWidgets.QSizePolicy.Policy.Preferred)
+        self.pb_file = QtWidgets.QProgressBar()
+        self.pb_total = QtWidgets.QProgressBar()
+        for pb in (self.pb_file, self.pb_total):
+            pb.setTextVisible(False)
+            pb.setRange(0, 1000)
+        self.pb_file.setFixedWidth(110)
+        self.pb_total.setMinimumWidth(160)
+        tip(self.pb_file, "File", "Progress of the current file.")
+        tip(self.pb_total, "Total", "Progress of the whole list.")
+        self.lbl_eta = label("", "mono")
+        self.btn_details = tip(QtWidgets.QPushButton("▸  Details"), "details")
+        self.btn_details.setObjectName("ghost")
+        self.btn_details.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_details.clicked.connect(self._toggle_log)
+        srow.addWidget(self.lbl_state, 3)
+        srow.addWidget(label("File", "field"))
+        srow.addWidget(self.pb_file)
+        srow.addWidget(label("Total", "field"))
+        srow.addWidget(self.pb_total, 2)
+        srow.addWidget(self.lbl_eta)
+        srow.addWidget(self.btn_details)
+        left.addWidget(sb)
+        self.log_view = QtWidgets.QPlainTextEdit()
+        self.log_view.setReadOnly(True)
+        self.log_view.setMaximumBlockCount(5000)
+        self.log_view.setFixedHeight(120)
+        self.log_view.hide()
+        left.addWidget(self.log_view)
+
+        # ---- right: options
+        opts_widget = QtWidgets.QWidget()
+        opts = QtWidgets.QVBoxLayout(opts_widget)
+        opts.setContentsMargins(0, 0, 6, 0)
+        opts.setSpacing(12)
+
+        p, lay = card()
+        top = QtWidgets.QHBoxLayout()
+        top.addWidget(section("Audio"))
+        top.addStretch(1)
+        self.cb_ai = tip(QtWidgets.QCheckBox("AI separation"), "ai")
+        self.cb_ai.setObjectName("switch")
+        self.cb_ai.setLayoutDirection(Qt.LayoutDirection.RightToLeft)
+        top.addWidget(self.cb_ai)
+        lay.addLayout(top)
+        stems_row = QtWidgets.QHBoxLayout()
+        stems_row.setSpacing(6)
+        self.cb_stems = {}
+        for key, text in STEMS:
+            b = tip(QtWidgets.QPushButton(text), key)
+            b.setObjectName("stem")
+            b.setCheckable(True)
+            b.setCursor(Qt.CursorShape.PointingHandCursor)
+            self.cb_stems[key] = b
+            stems_row.addWidget(b, 1)
+        lay.addLayout(stems_row)
+        chips = QtWidgets.QHBoxLayout()
+        chips.setSpacing(0)
+        chips.addWidget(label("Quick", "field"))
+        chips.addSpacing(4)
+        self.stem_chip_btns = []
+        for i, (text, keys, hk) in enumerate((("No music", ("dialog", "effect"), "no_music"),
+                                              ("Dialogue only", ("dialog",), "dialog_only"),
+                                              ("All", ("dialog", "effect", "music"), "all"))):
+            if i:
+                chips.addWidget(label("·", "field"))
+            b = tip(QtWidgets.QPushButton(text), hk)
+            b.setObjectName("link")
+            b.setCursor(Qt.CursorShape.PointingHandCursor)
+            b.clicked.connect(lambda _=False, k=keys: self._set_stems(k))
+            chips.addWidget(b)
+            self.stem_chip_btns.append(b)
+        chips.addStretch(1)
+        lay.addLayout(chips)
+        self.seg_tracks = Segmented([("mix", "One track"), ("sep", "Separate tracks")])
+        self.seg_tracks.set_tips({"mix": HELP["mix"], "sep": HELP["sep"]})
+        lay.addWidget(self.seg_tracks)
+        self.cb_hq = tip(QtWidgets.QCheckBox("High quality  (3 models, ~3× slower)"), "hq")
+        lay.addWidget(self.cb_hq)
+        self.lbl_mode = label("", "hint")
+        self.lbl_mode.setWordWrap(True)
+        lay.addWidget(self.lbl_mode)
+        opts.addWidget(p)
+
+        p, lay = card()
+        lay.addWidget(section("Format"))
+        grid = QtWidgets.QGridLayout()
+        grid.setHorizontalSpacing(10)
+        grid.setVerticalSpacing(8)
+        self.cmb_video = tip(QtWidgets.QComboBox(), "video")
+        for key, text in VIDEO_MODES:
+            self.cmb_video.addItem(text, key)
+        self.cmb_sr = tip(QtWidgets.QComboBox(), "sr")
+        self.cmb_sr.addItem("48 kHz", 48000)
+        self.cmb_sr.addItem("44.1 kHz", 44100)
+        self.cmb_ch = tip(QtWidgets.QComboBox(), "ch")
+        self.cmb_ch.addItem("Stereo", 2)
+        self.cmb_ch.addItem("Mono", 1)
+        self.cmb_ch.addItem("Original", 0)
+        grid.addWidget(label("Video", "field"), 0, 0)
+        grid.addWidget(self.cmb_video, 0, 1)
+        grid.addWidget(label("Audio", "field"), 1, 0)
+        ab = QtWidgets.QHBoxLayout()
+        ab.addWidget(self.cmb_sr)
+        ab.addWidget(self.cmb_ch)
+        grid.addLayout(ab, 1, 1)
+        grid.setColumnStretch(1, 1)
+        lay.addLayout(grid)
+        opts.addWidget(p)
+
+        p, lay = card()
+        lay.addWidget(section("Output"))
+        row = QtWidgets.QHBoxLayout()
+        row.setSpacing(6)
+        self.ed_out = tip(QtWidgets.QLineEdit(), "out")
+        self.ed_out.setPlaceholderText("Choose output folder …")
+        self.btn_out = tip(QtWidgets.QPushButton("…"), "out_pick")
+        self.btn_out.setFixedWidth(38)
+        self.btn_open_out = tip(QtWidgets.QPushButton("Open"), "out_open")
+        row.addWidget(self.ed_out, 1)
+        row.addWidget(self.btn_out)
+        row.addWidget(self.btn_open_out)
+        lay.addLayout(row)
+        lay.addWidget(label("File name", "field"))
+        self.ed_pattern = tip(QtWidgets.QLineEdit(), "pattern")
+        self.ed_pattern.setObjectName("mono")
+        lay.addWidget(self.ed_pattern)
+        self.lbl_preview = label("", "hint")
+        self.lbl_preview.setWordWrap(True)
+        lay.addWidget(self.lbl_preview)
+        self.cb_skip = tip(QtWidgets.QCheckBox("Skip existing MOVs"), "skip")
+        self.cb_keep = tip(QtWidgets.QCheckBox("Keep stems as WAV (_stems)"), "keep")
+        lay.addWidget(self.cb_skip)
+        lay.addWidget(self.cb_keep)
+        opts.addWidget(p)
+        opts.addStretch(1)
+
+        scroll = QtWidgets.QScrollArea()
+        scroll.setObjectName("side")
+        scroll.setWidgetResizable(True)
+        scroll.setWidget(opts_widget)
+        scroll.setFixedWidth(384)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        right = QtWidgets.QVBoxLayout()
+        right.setSpacing(10)
+        right.addWidget(scroll, 1)
+        self.btn_cancel = tip(QtWidgets.QPushButton("Cancel"), "cancel")
+        self.btn_cancel.setObjectName("secondary")
+        self.btn_cancel.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_start = tip(QtWidgets.QPushButton("Start"), "start")
+        self.btn_start.setObjectName("primary")
+        self.btn_start.setCursor(Qt.CursorShape.PointingHandCursor)
+        btns = QtWidgets.QHBoxLayout()
+        btns.addWidget(self.btn_cancel)
+        btns.addWidget(self.btn_start, 1)
+        right.addLayout(btns)
+        body.addLayout(right)
+
+        # ---- footer: tfrog small bottom left, app version + update bottom right
+        foot = QtWidgets.QHBoxLayout()
+        foot.setSpacing(6)
+        brand = tip(label("TFROG", "brand"), "made by tfrog", "tfrog.de")
+        foot.addWidget(brand, 0, Qt.AlignmentFlag.AlignVCenter)
+        foot.addStretch(1)
+        self.lbl_version = label(f"{APP_NAME} {APP_VERSION}", "version")
+        foot.addWidget(self.lbl_version)
+        self.btn_app_upd = tip(QtWidgets.QPushButton("Update app"), "app_update")
+        self.btn_app_upd.setObjectName("ghost")
+        self.btn_app_upd.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_app_upd.clicked.connect(lambda: self._check_app_update(manual=True))
+        foot.addWidget(self.btn_app_upd)
+        v.addLayout(foot)
+
+        # signals
+        self.btn_add_files.clicked.connect(self._pick_files)
+        self.btn_add_folder.clicked.connect(self._pick_folder)
+        self.btn_add_bd.clicked.connect(self._pick_bluray)
+        self.btn_remove.clicked.connect(self._remove_selected)
+        self.btn_clear.clicked.connect(self._clear)
+        self.btn_apply_all.clicked.connect(self._apply_to_all)
+        self.tree.paths_dropped.connect(self.add_paths)
+        self.tree.itemSelectionChanged.connect(self._update_buttons)
+        self.tree.currentItemChanged.connect(self._update_preview_panel)
+        self.tree.itemDoubleClicked.connect(self._on_double_click)
+        self.tree.itemChanged.connect(self._on_item_changed)
+        del_sc = QtGui.QShortcut(QtGui.QKeySequence(Qt.Key.Key_Delete), self.tree)
+        del_sc.activated.connect(self._remove_selected)
+        self.strip.startChanged.connect(self._on_strip_moved)
+        self.strip.released.connect(lambda _t: self._grab_poster())
+        self.cmb_prev_len.currentIndexChanged.connect(
+            lambda _i: self.strip.set_window(self.strip.start, float(self.cmb_prev_len.currentData())))
+        self.sl_vol.valueChanged.connect(self._on_volume)
+        self.btn_listen.clicked.connect(lambda: self._preview(self.seg_mode.value()))
+        self.btn_prev_stop.clicked.connect(self._stop_preview)
+        self.btn_prev_play.clicked.connect(self._toggle_play)
+        self.sl_clip.sliderMoved.connect(self._seek_clip)
+        self.cb_prev_loop.toggled.connect(self._apply_loop)
+        self.seg_ab.changed.connect(self._ab_changed)
+        self.cmb_prev_file.currentIndexChanged.connect(self._on_prev_file_changed)
+        self.cmb_prev_track.currentIndexChanged.connect(self._on_prev_track_changed)
+        sc = QtGui.QShortcut(QtGui.QKeySequence(Qt.Key.Key_Space), self)
+        sc.activated.connect(self._toggle_play)
+        self.btn_out.clicked.connect(self._pick_out)
+        self.btn_open_out.clicked.connect(self._open_out)
+        self.btn_start.clicked.connect(self._start)
+        self.btn_cancel.clicked.connect(self._cancel)
+        self.cb_ai.toggled.connect(self._on_options_changed)
+        for cb in self.cb_stems.values():
+            cb.toggled.connect(self._on_options_changed)
+        self.seg_tracks.changed.connect(self._on_options_changed)
+        self.cb_hq.toggled.connect(self._on_options_changed)
+        self.ed_pattern.textChanged.connect(self._refresh_names)
+        self.ed_out.textChanged.connect(self._update_buttons)
+        self.cmb_lang.currentTextChanged.connect(self._apply_lang_pref)
+
+    # ------------------------------------------------------------------ theme / settings
+    def apply_theme(self, theme, accent, save=True, custom=None):
+        if custom is not None:
+            self.custom = valid_base(custom) or self.custom
+        self.theme, self.accent = theme, accent
+        self.c = c = theme_colors(theme, accent, self.custom)
+        QtWidgets.QApplication.instance().setStyleSheet(build_qss(c))
+        self.poster.set_colors(c)
+        self.strip.set_colors(c)
+        self.logo.set_colors(c)
+        self.tree.empty_color = c["muted"]
+        self.tree.text_color = c["text"]
+        self.tree.line_color = c["border_hi"]
+        self.tree.logo_colors = {"accent": c["accent"], "clip2": c["text"], "clip3": c["border_hi"]}
+        self.btn_add_files.setIcon(make_icon("file", c["accent_text"]))
+        self.btn_add_folder.setIcon(make_icon("folder", c["accent_text"]))
+        self.btn_add_bd.setIcon(make_icon("disc", c["accent_text"]))
+        self._show_update_flag()
+        if self.app_update:
+            self._show_app_update(self.app_update)
+        set_dark_titlebar(self, c["dark"])
+        for key, it in self.items.items():
+            self._set_icon(it, self.sources.get(key))
+            st = it.data(self.C_STATUS, Qt.ItemDataRole.UserRole)
+            if st:
+                self._set_status(it, it.text(self.C_STATUS), st)
+        self._refresh_names()
+        self.tree.viewport().update()
+        if save:
+            self.settings.setValue("theme", theme)
+            self.settings.setValue("accent", accent)
+            if self.custom:
+                self.settings.setValue("custom_colors", json.dumps(self.custom))
+
+    def set_tooltips(self, on):
+        self.tip_filter.enabled = bool(on)
+        if not on:
+            QtWidgets.QToolTip.hideText()
+        self.settings.setValue("tooltips", "true" if on else "false")
+
+    def _state_color(self, state):
+        c = self.c
+        return {"idle": c["muted"], "run": c["warn"], "ok": c["accent_text"], "muted": c["border_hi"],
+                "warn": c["warn"], "err": c["err"]}.get(state, c["muted"])
+
+    def _open_settings(self, page=0):
+        dlg = SettingsDialog(self, page)
+        dlg.exec()
+
+    def _load_settings(self):
+        s = self.settings
+        stems = s.value("stems", "dialog,effect")
+        stems = stems if isinstance(stems, str) else ",".join(stems)
+        self.cb_ai.setChecked(s.value("ai", "true") == "true")
+        self._set_stems(tuple(x for x in stems.split(",") if x))
+        self.seg_tracks.set_value("sep" if s.value("separate", "false") == "true" else "mix")
+        self.cb_hq.setChecked(s.value("hq", "false") == "true")
+        self.cmb_lang.setCurrentText(s.value("lang", "jpn"))
+        self._set_combo_data(self.cmb_video, s.value("video", "copy"))
+        self._set_combo_data(self.cmb_sr, int(s.value("samplerate", 48000)))
+        self._set_combo_data(self.cmb_ch, int(s.value("channels", 2)))
+        self.ed_out.setText(s.value("out_dir", ""))
+        self.ed_pattern.setText(s.value("pattern", "{name}_{stems}"))
+        self.cb_skip.setChecked(s.value("skip", "true") == "true")
+        self.cb_keep.setChecked(s.value("keep", "false") == "true")
+        self._set_combo_data(self.cmb_prev_len, int(s.value("prev_len", 20)))
+        self.strip.set_window(0, float(self.cmb_prev_len.currentData()))
+        geo = s.value("geometry")
+        if geo is not None:
+            self.restoreGeometry(geo)
+
+    def _save_settings(self):
+        s = self.settings
+        s.setValue("stems", ",".join(self._selected_stems()))
+        s.setValue("ai", "true" if self.cb_ai.isChecked() else "false")
+        s.setValue("separate", "true" if self._sep() else "false")
+        s.setValue("hq", "true" if self.cb_hq.isChecked() else "false")
+        s.setValue("lang", self.cmb_lang.currentText().strip())
+        s.setValue("video", self.cmb_video.currentData())
+        s.setValue("samplerate", self.cmb_sr.currentData())
+        s.setValue("channels", self.cmb_ch.currentData())
+        s.setValue("out_dir", self.ed_out.text().strip())
+        s.setValue("pattern", self.ed_pattern.text())
+        s.setValue("skip", "true" if self.cb_skip.isChecked() else "false")
+        s.setValue("keep", "true" if self.cb_keep.isChecked() else "false")
+        s.setValue("prev_len", self.cmb_prev_len.currentData())
+        s.setValue("geometry", self.saveGeometry())
+        s.sync()
+
+    @staticmethod
+    def _set_combo_data(combo, value):
+        for i in range(combo.count()):
+            if str(combo.itemData(i)) == str(value):
+                combo.setCurrentIndex(i)
+                return
+
+    # ------------------------------------------------------------------ updates
+    def _load_update_result(self):
+        raw = self.settings.value("update_result", "")
+        try:
+            self.update_result = json.loads(raw) if raw else None
+        except (TypeError, ValueError):
+            self.update_result = None
+        if self.update_result:
+            # model files may have changed since -> recompute locally
+            rel = self.update_result.get("release")
+            sizes = rel.get("assets") if rel and rel.get("tag") == MODEL_TAG else None
+            self.update_result["models"] = model_state(sizes)
+            for p in self.update_result.get("packages", []):
+                cur = installed_version(p["name"])
+                p["installed"] = cur
+                p["update"] = bool(cur and p.get("latest") and ver_tuple(p["latest"]) > ver_tuple(cur)
+                                   and not (p["name"] == "torch" and torch_variant() in PINNED_TORCH))
+        self._show_update_flag()
+
+    def set_update_result(self, res):
+        self.update_result = res
+        try:
+            self.settings.setValue("update_result", json.dumps(res))
+            self.settings.setValue("last_update_check", float(res.get("time", time.time())))
+        except (TypeError, ValueError):
+            pass
+        self._show_update_flag()
+
+    def _show_update_flag(self):
+        on = updates_available(self.update_result)
+        self.btn_settings.setText("Settings  ·  Updates" if on else "Settings")
+        self.btn_settings.setIcon(make_icon("gear", self.c["accent_text"] if on else self.c["muted"]))
+        set_state(self.btn_settings, "update" if on else "")
+        tip(self.btn_settings, "updates_dot" if on else "settings")
+
+    def _auto_update_check(self):
+        if self.settings.value("auto_update", "true") != "true":
+            return
+        last = float(self.settings.value("last_update_check", 0) or 0)
+        if time.time() - last < UPDATE_EVERY:
+            return
+        th = UpdateCheckThread(self)
+        th.result.connect(self.set_update_result)
+        th.finished.connect(lambda th=th: th.deleteLater())
+        self._auto_th = th
+        th.start()
+
+    # -- app update (GitHub)
+    def _check_app_update(self, manual=True):
+        if any(t.mode == "check" for t in self._app_threads):
+            return
+        if manual and self.app_update and self.app_update.get("newer"):
+            return self._ask_app_update(self.app_update)
+        if manual:
+            self.btn_app_upd.setEnabled(False)
+            self.lbl_state.setText("Looking for a new RawPrep version …")
+        th = AppUpdateThread("check", parent=self)
+        th.checked.connect(lambda info, m=manual: self._on_app_checked(info, m))
+        th.failed.connect(lambda msg, m=manual: self._on_app_failed(msg, m))
+        self._start_app_thread(th)
+
+    def _start_app_thread(self, th):
+        th.finished.connect(lambda th=th: (self._app_threads.remove(th) if th in self._app_threads else None,
+                                           th.deleteLater()))
+        self._app_threads.append(th)
+        th.start()
+
+    def _on_app_checked(self, info, manual):
+        self.btn_app_upd.setEnabled(True)
+        self.settings.setValue("last_app_check", time.time())
+        if info.get("newer"):
+            first = (self.app_update or {}).get("version") != info.get("version")
+            self.app_update = info
+            self._show_app_update(info)
+            if first:
+                self.log(f"RawPrep {info.get('version')} is available (you have {APP_VERSION}) – "
+                         "click “Update” at the bottom right.")
+            if manual:
+                self._ask_app_update(info)
+        elif manual:
+            self.lbl_state.setText(f"✓  You have the newest version ({APP_VERSION}).")
+
+    def _on_app_failed(self, msg, manual):
+        self.btn_app_upd.setEnabled(True)
+        if manual:
+            self.lbl_state.setText("Update check failed.")
+            QtWidgets.QMessageBox.warning(self, APP_NAME, f"Could not check for a new version:\n{msg}")
+        else:
+            self.log(f"App update check: {msg}")
+
+    def _show_app_update(self, info):
+        """The update button lights up in the accent color with the new version number."""
+        notes = str(info.get("notes") or "").strip()
+        self.btn_app_upd.setText(f"●  Update to {info.get('version')}")
+        set_state(self.btn_app_upd, "new")
+        tip(self.btn_app_upd, f"RawPrep {info.get('version')} is ready",
+            f"You have {APP_VERSION}. Click to update – RawPrep restarts afterwards."
+            + (f"\n\nNew: {notes[:400]}" if notes else ""))
+
+    def _ask_app_update(self, info):
+        if self.worker is not None:
+            QtWidgets.QMessageBox.information(self, APP_NAME, "Please wait until the export is finished.")
+            return
+        notes = str(info.get("notes") or "").strip()
+        q = QtWidgets.QMessageBox.question(
+            self, "Update app", f"RawPrep {info.get('version')} is available (you have {APP_VERSION})."
+            + (f"\n\n{notes[:600]}" if notes else "") + "\n\nUpdate now? RawPrep restarts afterwards.")
+        if q != QtWidgets.QMessageBox.StandardButton.Yes:
+            return
+        self.btn_app_upd.setEnabled(False)
+        self.btn_start.setEnabled(False)
+        self.lbl_state.setText(f"Updating to {info.get('version')} …")
+        QtWidgets.QApplication.setOverrideCursor(Qt.CursorShape.BusyCursor)
+        th = AppUpdateThread("install", info, self)
+        th.status.connect(self.lbl_state.setText)
+        th.installed.connect(self._on_app_installed)
+        th.failed.connect(self._on_app_install_failed)
+        self._start_app_thread(th)
+
+    def _on_app_install_failed(self, msg):
+        QtWidgets.QApplication.restoreOverrideCursor()
+        self.btn_app_upd.setEnabled(True)
+        self._update_buttons()
+        self.lbl_state.setText("Update failed.")
+        self.log(f"App update failed: {msg}")
+        QtWidgets.QMessageBox.warning(self, APP_NAME, f"The update failed:\n{msg}\n\nRawPrep keeps working "
+                                                      "with the current version.")
+
+    def _on_app_installed(self, path):
+        QtWidgets.QApplication.restoreOverrideCursor()
+        self.log(f"✓ RawPrep updated – restarting …")
+        self._restart_path = path
+        self.close()
+
+    def run_updater(self, packages, torch_up, ffmpeg_up):
+        if self.worker is not None:
+            return False
+        try:
+            launch_updater(packages, torch_up, ffmpeg_up)
+        except Exception as e:
+            QtWidgets.QMessageBox.critical(self, APP_NAME, f"Could not start the updater:\n{e}")
+            return False
+        self._closing_for_update = True
+        QtCore.QTimer.singleShot(150, self.close)
+        return True
+
+    # ------------------------------------------------------------------ options
+    def _selected_stems(self):
+        return [k for k, _ in STEMS if self.cb_stems[k].isChecked()]
+
+    def _set_stems(self, keys):
+        for k, cb in self.cb_stems.items():
+            cb.blockSignals(True)
+            cb.setChecked(k in keys)
+            cb.blockSignals(False)
+        self._on_options_changed()
+
+    def _sep(self):
+        """Each stem as its own track?"""
+        return self.seg_tracks.value() == "sep"
+
+    def _is_passthrough(self):
+        return (not self.cb_ai.isChecked()) or (
+            not self._sep() and set(self._selected_stems()) == ALL_STEMS)
+
+    def _stems_ok(self):
+        return (not self.cb_ai.isChecked()) or bool(self._selected_stems())
+
+    def _stems_tag(self):
+        if not self.cb_ai.isChecked():
+            return "orig"
+        stems = self._selected_stems()
+        if not stems:
+            return "none"
+        if self._is_passthrough():
+            return "full"
+        if self._sep():
+            return "stems"
+        return "-".join(stems)
+
+    def _on_options_changed(self, *_):
+        self._update_mode_hint()
+        self._refresh_names()
+        self._update_buttons()
+
+    def _update_mode_hint(self):
+        stems = self._selected_stems()
+        state = ""
+        if not self.cb_ai.isChecked():
+            txt = "No AI: the selected channels are mixed and converted. Very fast."
+        elif not stems:
+            txt, state = "Tick at least one stem.", "warn"
+        elif self._is_passthrough():
+            txt = "All three in one track = the original audio – no AI needed, very fast."
+        elif self._sep():
+            txt = f"AI · {len(stems)} separate track(s): " + ", ".join(STEM_LABEL[s] for s in stems)
+        else:
+            txt = "AI · one track: " + " + ".join(STEM_LABEL[s] for s in stems)
+        if self.cb_ai.isChecked() and stems and not self._is_passthrough() and self.cb_hq.isChecked():
+            missing = [n for n in MODELS_HQ if not (MODEL_DIR / n).is_file()]
+            if missing:
+                txt += f"  ·  {len(missing)} extra model(s) are downloaded on first use."
+        self.lbl_mode.setText(txt)
+        set_state(self.lbl_mode, state)
+
+    def _collect_opts(self):
+        return {
+            "ai": self.cb_ai.isChecked(),
+            "stems": self._selected_stems(),
+            "separate_tracks": self._sep(),
+            "hq": self.cb_hq.isChecked(),
+            "video": self.cmb_video.currentData(),
+            "samplerate": int(self.cmb_sr.currentData()),
+            "channels": int(self.cmb_ch.currentData()),
+            "out_dir": self.ed_out.text().strip(),
+            "skip_existing": self.cb_skip.isChecked(),
+            "keep_stems": self.cb_keep.isChecked(),
+        }
+
+    # ------------------------------------------------------------------ adding sources
+    def _pick_files(self):
+        start = self.settings.value("last_in", "")
+        exts = " ".join(f"*{e}" for e in sorted(VIDEO_EXTS))
+        files, _ = QtWidgets.QFileDialog.getOpenFileNames(
+            self, "Choose video files", start, f"Video ({exts});;All files (*.*)")
+        if files:
+            self.settings.setValue("last_in", str(Path(files[0]).parent))
+            self.add_paths(files)
+
+    def _pick_folder(self):
+        start = self.settings.value("last_in", "")
+        folder = QtWidgets.QFileDialog.getExistingDirectory(self, "Choose folder", start)
+        if folder:
+            self.settings.setValue("last_in", folder)
+            self.add_paths([folder])
+
+    def _pick_bluray(self):
+        start = self.settings.value("last_bd", "") or self.settings.value("last_in", "")
+        folder = QtWidgets.QFileDialog.getExistingDirectory(
+            self, "Choose the Blu-ray folder (disc folder, BDMV, or a folder with DISC1, DISC2 …)", start)
+        if not folder:
+            return
+        self.settings.setValue("last_bd", folder)
+        discs = find_bdmv(folder)
+        if not discs:
+            QtWidgets.QMessageBox.information(
+                self, APP_NAME, "No Blu-ray found in this folder.\n\nPick the folder that contains BDMV "
+                                "(or BDMV itself).")
+            return
+        self._scan_discs(discs)
+
+    def add_paths(self, paths):
+        if self.worker is not None:
+            return
+        files, discs = collect_inputs(paths)
+        if discs:
+            self._scan_discs(discs)
+        if files:
+            self.add_sources([file_source(f) for f in files])
+        elif not discs and paths:
+            self.log("No (new) video files found.")
+
+    def _scan_discs(self, bdmvs):
+        if not FFPROBE:
+            self.log("ERROR: ffprobe not found.")
+            return
+        self.lbl_state.setText(f"Reading Blu-ray ({len(bdmvs)} disc{'s' if len(bdmvs) != 1 else ''}) …")
+        QtWidgets.QApplication.setOverrideCursor(Qt.CursorShape.BusyCursor)
+        th = ScanThread(bdmvs, self)
+        th.scanned.connect(self._on_scanned)
+        th.finished.connect(lambda th=th: (self.scan_threads.remove(th) if th in self.scan_threads else None,
+                                           th.deleteLater()))
+        self.scan_threads.append(th)
+        th.start()
+
+    def _on_scanned(self, discs, errors):
+        QtWidgets.QApplication.restoreOverrideCursor()
+        self.lbl_state.setText("Ready.")
+        for e in errors:
+            self.log(f"Blu-ray: {e}")
+        if not discs:
+            if errors:
+                QtWidgets.QMessageBox.warning(self, APP_NAME, "Could not read the Blu-ray:\n\n" + "\n".join(errors[:5]))
+            return
+        dlg = BluRayDialog(self, discs, self.list_dir, self.c)
+        if dlg.exec() != QtWidgets.QDialog.DialogCode.Accepted:
+            return
+        srcs = [dlg.source_for(d, t) for d, t in dlg.selected()]
+        self.add_sources(srcs)
+        self.log(f"Blu-ray: {len(srcs)} title(s) added.")
+
+    def add_sources(self, srcs):
+        srcs = [s for s in srcs if s["key"] not in self.items]
+        if not srcs:
+            return
+        if not FFPROBE:
+            self.log("ERROR: ffprobe not found.")
+            return
+        if not self.ed_out.text().strip():
+            first = Path(srcs[0]["path"])
+            base = first.parent
+            if srcs[0]["kind"] == "bd":   # next to the disc folder, not inside BDMV/STREAM
+                base = Path(srcs[0]["key"][3:].split("#")[0]).parent.parent
+            self.ed_out.setText(str(base / "out"))
+        self.tree.blockSignals(True)
+        for src in srcs:
+            it = QtWidgets.QTreeWidgetItem(["", "", "", "", "", ""])
+            short = {"Main feature": "main", "Episode": "episode", "Play all": "play all"}.get(src.get("tag"), "")
+            it.setText(self.C_FILE, src["name"] + (f"  ({short})" if short else ""))
+            it.setToolTip(self.C_FILE, tip_html(src["name"] + (f"  ·  {src['tag']}" if src.get("tag") else ""),
+                                                src.get("tip") or src["path"]))
+            it.setData(self.C_FILE, Qt.ItemDataRole.UserRole, src["key"])
+            it.setSizeHint(self.C_FILE, QtCore.QSize(0, 34))
+            it.setFlags(it.flags() | Qt.ItemFlag.ItemIsEditable)
+            self._set_icon(it, src)
+            if src.get("duration"):
+                it.setText(self.C_LEN, fmt_time(src["duration"]))
+            self.tree.addTopLevelItem(it)
+            self.items[src["key"]] = it
+            self.sources[src["key"]] = src
+            self._set_status(it, "Analyzing …", "run")
+        self.tree.blockSignals(False)
+        th = ProbeThread(srcs, self)
+        th.result.connect(self._on_probe)
+        th.done.connect(self._probe_finished)
+        self.probe_threads.append(th)
+        th.start()
+        self.log(f"{len(srcs)} source(s) added.")
+        self._refresh_names()
+        self._update_buttons()
+
+    def _set_icon(self, it, src):
+        if src is not None:
+            it.setIcon(self.C_FILE, make_icon("disc" if src["kind"] == "bd" else "film",
+                                              self.c["accent_text"] if src["kind"] == "bd" else self.c["muted"]))
+
+    def _probe_finished(self, th):
+        th.wait()
+        if th in self.probe_threads:
+            self.probe_threads.remove(th)
+        th.deleteLater()
+        self._update_buttons()
+
+    def _on_probe(self, key, info, err):
+        it = self.items.get(key)
+        if it is None:
+            return
+        if info is None:
+            self._set_status(it, "Error", "err")
+            it.setToolTip(self.C_STATUS, err)
+            self.log(f"Analysis failed: {self.sources[key]['name']}: {err}")
+            return
+        self.infos[key] = info
+        self.tree.blockSignals(True)
+        it.setText(self.C_LEN, fmt_time(info["duration"]))
+        it.setToolTip(self.C_LEN, video_summary(info))
+        self.tree.blockSignals(False)
+        combo = QtWidgets.QComboBox()
+        combo.setObjectName("cell")
+        for a in info["audio"]:
+            combo.addItem(audio_label(a), a["a"])
+            combo.setItemData(combo.count() - 1, tip_html(audio_label(a),
+                              f"{LANG_NAMES.get(a['lang'], a['lang'])} · {a['channels']} channels · {a['sr']} Hz"),
+                              Qt.ItemDataRole.ToolTipRole)
+        tip(combo, "Audio track", "Which audio track of this source is used.")
+        self.tree.setItemWidget(it, self.C_AUDIO, combo)
+        chips = ChannelChips()
+        chips.changed.connect(self._refresh_names)
+        chips.changed.connect(lambda k=key: self._chips_changed(k))
+        self.tree.setItemWidget(it, self.C_CH, chips)
+        combo.currentIndexChanged.connect(lambda _i, k=key: self._on_track_changed(k))
+        self._select_lang(combo, info)
+        self._on_track_changed(key)
+        self._set_status(it, "Ready", "idle")
+        self._rebuild_prev_files()
+        if self.tree.currentItem() is None:
+            self.tree.setCurrentItem(it)
+        elif self.tree.currentItem() is it:
+            self._update_preview_panel()
+        self._update_buttons()
+
+    def _on_track_changed(self, key):
+        it = self.items.get(key)
+        info = self.infos.get(key)
+        if it is None or info is None:
+            return
+        combo = self.tree.itemWidget(it, self.C_AUDIO)
+        chips = self.tree.itemWidget(it, self.C_CH)
+        if combo is None or chips is None:
+            return
+        track = info["audio"][int(combo.currentData())]
+        chips.set_channels(track["names"])
+        if self.tree.currentItem() is it:
+            self._update_preview_panel()
+
+    def _chips_changed(self, key):
+        it = self.items.get(key)
+        if it is not None and self.tree.currentItem() is it:
+            self._update_solo_buttons()
+
+    def _apply_to_all(self):
+        sel = [it for it in self.tree.selectedItems() if it.data(self.C_FILE, Qt.ItemDataRole.UserRole) in self.infos]
+        if not sel:
+            self.log("First select the row whose track/channels should be applied.")
+            return
+        src = sel[0]
+        src_key = src.data(self.C_FILE, Qt.ItemDataRole.UserRole)
+        src_combo = self.tree.itemWidget(src, self.C_AUDIO)
+        src_chips = self.tree.itemWidget(src, self.C_CH)
+        a = int(src_combo.currentData())
+        src_track = self.infos[src_key]["audio"][a]
+        names = src_chips.selected_names()
+        count = 0
+        for key, it in self.items.items():
+            if it is src or key not in self.infos:
+                continue
+            tracks = self.infos[key]["audio"]
+            if a < len(tracks) and tracks[a]["lang"] == src_track["lang"]:
+                target = a
+            else:
+                target = next((t["a"] for t in tracks if t["lang"] == src_track["lang"]), None)
+            if target is None:
+                continue
+            combo = self.tree.itemWidget(it, self.C_AUDIO)
+            chips = self.tree.itemWidget(it, self.C_CH)
+            combo.setCurrentIndex(target)
+            chips.set_selected_names(names)
+            count += 1
+        self.log(f"Track #{a + 1} ({src_track['lang']}) + channels "
+                 f"[{ch_tag(src_chips.names, src_chips.selected())}] applied to {count} row(s).")
+
+    def _select_lang(self, combo, info):
+        pref = self.cmb_lang.currentText().strip().lower()
+        for a in info["audio"]:
+            if a["lang"] == pref:
+                combo.setCurrentIndex(a["a"])
+                return
+        combo.setCurrentIndex(0)
+
+    def _apply_lang_pref(self, *_):
+        for key, it in self.items.items():
+            combo = self.tree.itemWidget(it, self.C_AUDIO)
+            if combo is not None and key in self.infos:
+                self._select_lang(combo, self.infos[key])
+
+    def _remove_selected(self):
+        if self.worker is not None:
+            return
+        for it in self.tree.selectedItems():
+            key = it.data(self.C_FILE, Qt.ItemDataRole.UserRole)
+            self.items.pop(key, None)
+            self.infos.pop(key, None)
+            self.sources.pop(key, None)
+            self.tree.takeTopLevelItem(self.tree.indexOfTopLevelItem(it))
+        self._rebuild_prev_files()
+        self._update_preview_panel()
+        self._refresh_names()
+        self._update_buttons()
+
+    def _clear(self):
+        if self.worker is not None:
+            return
+        self.tree.clear()
+        self.items.clear()
+        self.infos.clear()
+        self.sources.clear()
+        self._stop_preview()
+        self._rebuild_prev_files()
+        self._update_preview_panel()
+        self._refresh_names()
+        self._update_buttons()
+
+    def _set_status(self, it, text, state):
+        self.tree.blockSignals(True)
+        col = self._state_color(state)
+        it.setText(self.C_STATUS, text)
+        it.setData(self.C_STATUS, Qt.ItemDataRole.UserRole, state)
+        it.setForeground(self.C_STATUS, QtGui.QBrush(QtGui.QColor(col)))
+        it.setIcon(self.C_STATUS, make_icon("dot", col, 12))
+        self.tree.blockSignals(False)
+
+    # -- output names (pattern, or renamed by double-click)
+    def _on_double_click(self, it, col):
+        if col == self.C_OUT and self.worker is None:
+            self.tree.editItem(it, self.C_OUT)
+
+    def _on_item_changed(self, it, col):
+        if col != self.C_OUT or self._names_busy:
+            return
+        text = it.text(self.C_OUT).strip()
+        if text.lower().endswith(".mov"):
+            text = text[:-4]
+        auto = it.data(self.C_OUT, Qt.ItemDataRole.ToolTipRole)
+        it.setData(self.C_OUT, Qt.ItemDataRole.UserRole, safe_filename(text) + ".mov" if text and
+                   (safe_filename(text) + ".mov") != auto else None)
+        self._refresh_names()
+
+    def _refresh_names(self, *_):
+        pattern = self.ed_pattern.text() or "{name}"
+        tag = self._stems_tag()
+        first = None
+        self._names_busy = True
+        self.tree.blockSignals(True)
+        for i in range(self.tree.topLevelItemCount()):
+            it = self.tree.topLevelItem(i)
+            key = it.data(self.C_FILE, Qt.ItemDataRole.UserRole)
+            src = self.sources.get(key)
+            row_tag, ch = tag, "all"
+            chips = self.tree.itemWidget(it, self.C_CH)
+            if chips is not None and chips.buttons and not chips.all_selected():
+                ch = ch_tag(chips.names, chips.selected())
+                row_tag = f"{tag}_{ch}"
+            auto = make_out_name(pattern, src["stem"] if src else "output", i + 1, row_tag, ch)
+            custom = it.data(self.C_OUT, Qt.ItemDataRole.UserRole)
+            name = custom or auto
+            it.setText(self.C_OUT, name)
+            it.setData(self.C_OUT, Qt.ItemDataRole.ToolTipRole, auto)
+            f = it.font(self.C_OUT)
+            f.setItalic(bool(custom))
+            it.setFont(self.C_OUT, f)
+            it.setForeground(self.C_OUT, QtGui.QBrush(QtGui.QColor(self.c["text"] if custom else self.c["muted"])))
+            if first is None:
+                first = name
+        self.tree.blockSignals(False)
+        self._names_busy = False
+        acc = self.c["accent_text"]
+        if first:
+            self.lbl_preview.setText(f"First file: <span style='color:{acc}'>{_esc(first)}</span>")
+        else:
+            example = make_out_name(pattern, "Show.S01E01.1080p", 1, tag)
+            self.lbl_preview.setText(f"Example: <span style='color:{acc}'>{_esc(example)}</span>")
+
+    def _update_buttons(self, *_):
+        running = self.worker is not None
+        probing = bool(self.probe_threads)
+        n = self.tree.topLevelItemCount()
+        ready = sum(1 for k in self.items if k in self.infos)
+        n_bd = sum(1 for s in self.sources.values() if s["kind"] == "bd")
+        self.lbl_count.setText("" if not n else f"{n} row{'s' if n != 1 else ''}" +
+                               (f" · {n_bd} Blu-ray title{'s' if n_bd != 1 else ''}" if n_bd else ""))
+        self.lbl_count.setVisible(bool(n))
+        ai = self.cb_ai.isChecked()
+        for w in (self.btn_add_files, self.btn_add_folder, self.btn_add_bd, self.btn_clear, self.ed_out,
+                  self.btn_out, self.ed_pattern, self.cmb_lang, self.cmb_video, self.cmb_sr,
+                  self.cmb_ch, self.cb_skip, self.cb_ai):
+            w.setEnabled(not running)
+        for w in (self.seg_tracks, self.cb_keep, *self.cb_stems.values(), *self.stem_chip_btns):
+            w.setEnabled(not running and ai)
+        self.cb_hq.setEnabled(not running and ai and not self._is_passthrough())
+        self.btn_apply_all.setEnabled(not running and len(self.infos) > 1 and bool(self.tree.selectedItems()))
+        self.btn_remove.setEnabled(not running and bool(self.tree.selectedItems()))
+        self.tree.setAcceptDrops(not running)
+        for key, it in self.items.items():
+            combo = self.tree.itemWidget(it, self.C_AUDIO)
+            if combo is not None:
+                combo.setEnabled(not running)
+            chips = self.tree.itemWidget(it, self.C_CH)
+            if chips is not None:
+                chips.set_locked(running)
+        prev_busy = bool(self.preview_threads)
+        job = self._current_job()
+        cur_ok = job is not None
+        for b in self.prev_solo_btns:
+            b.setEnabled(cur_ok)
+        ai_prev = self.seg_mode.value() == "result" and not self._is_passthrough()
+        self.btn_listen.setEnabled(cur_ok and not (ai_prev and running))
+        self.strip.setEnabled(cur_ok)
+        self.cmb_prev_file.setEnabled(self.cmb_prev_file.count() > 0)
+        self.cmb_prev_track.setEnabled(cur_ok and not running)
+        self.btn_start.setEnabled(not running and not probing and not prev_busy and ready > 0
+                                  and self._stems_ok() and bool(self.ed_out.text().strip()) and bool(FFMPEG))
+        self.btn_cancel.setEnabled(running)
+
+    # ------------------------------------------------------------------ output folder
+    def _pick_out(self):
+        start = self.ed_out.text().strip() or self.settings.value("last_in", "")
+        folder = QtWidgets.QFileDialog.getExistingDirectory(self, "Choose output folder", start)
+        if folder:
+            self.ed_out.setText(folder)
+
+    def _open_out(self):
+        folder = self.ed_out.text().strip()
+        if folder and Path(folder).is_dir():
+            QtGui.QDesktopServices.openUrl(QtCore.QUrl.fromLocalFile(folder))
+
+    # ------------------------------------------------------------------ start / stop
+    def _start(self):
+        opts = self._collect_opts()
+        if not self._is_passthrough():
+            missing = ai_missing()
+            if missing:
+                QtWidgets.QMessageBox.critical(
+                    self, APP_NAME, "Python packages for the AI separation are missing: " + ", ".join(missing)
+                    + "\n\nPlease run the RawPrep setup again.")
+                return
+        self._stop_preview()
+        jobs = []
+        names = {}
+        for i in range(self.tree.topLevelItemCount()):
+            it = self.tree.topLevelItem(i)
+            key = it.data(self.C_FILE, Qt.ItemDataRole.UserRole)
+            info = self.infos.get(key)
+            if info is None:
+                continue
+            combo = self.tree.itemWidget(it, self.C_AUDIO)
+            chips = self.tree.itemWidget(it, self.C_CH)
+            a = int(combo.currentData()) if combo is not None else 0
+            ch_names = info["audio"][a]["names"]
+            ch_sel = chips.selected() if chips is not None and chips.buttons else list(range(len(ch_names)))
+            out_name = it.text(self.C_OUT)
+            k = out_name.lower()
+            if k in names:
+                QtWidgets.QMessageBox.warning(
+                    self, APP_NAME, f"Two rows would create the same file:\n{out_name}\n\nRename one of them "
+                                    "(double-click the OUTPUT name) or use {idx} in the file name pattern.")
+                return
+            names[k] = True
+            src = self.sources[key]
+            jobs.append({"row": i, "src": src, "name": src["name"], "info": info, "audio": a,
+                         "ch_names": ch_names, "channels": ch_sel, "all_ch": len(ch_sel) == len(ch_names),
+                         "out_name": out_name})
+            self._set_status(it, "Waiting", "muted")
+        if not jobs:
+            return
+        try:
+            Path(opts["out_dir"]).mkdir(parents=True, exist_ok=True)
+        except OSError as e:
+            QtWidgets.QMessageBox.critical(self, APP_NAME, f"Invalid output folder:\n{e}")
+            return
+        self._save_settings()
+        self.pb_file.setValue(0)
+        self.pb_total.setValue(0)
+        self.log("─" * 60)
+        self.log(f"Start · {len(jobs)} file(s) · {self._stems_tag()} · {self.cmb_video.currentText()} → {opts['out_dir']}")
+        self._t_start = time.monotonic()
+        self.worker = Worker(jobs, opts, self.separator, self)
+        self.worker.sig_log.connect(self.log)
+        self.worker.sig_status.connect(self._on_job_status)
+        self.worker.sig_file_progress.connect(lambda f: self.pb_file.setValue(int(f * 1000)))
+        self.worker.sig_overall.connect(self._on_overall)
+        self.worker.sig_done.connect(self._on_done)
+        self.worker.finished.connect(self._on_worker_finished)
+        self._update_buttons()
+        self.worker.start()
+
+    def _cancel(self):
+        if self.worker is not None:
+            self.worker.cancel()
+            self.lbl_state.setText("Cancelling …")
+
+    def _on_job_status(self, row, text, state):
+        it = self.tree.topLevelItem(row)
+        if it is not None:
+            self._set_status(it, text, state)
+            if state == "run":
+                self.tree.scrollToItem(it)
+                self.lbl_state.setText(f"{self.sources[it.data(self.C_FILE, Qt.ItemDataRole.UserRole)]['name']} · {text}")
+
+    def _on_overall(self, frac):
+        self.pb_total.setValue(int(frac * 1000))
+        elapsed = time.monotonic() - self._t_start
+        self.setWindowTitle(f"{int(frac * 100)}% · {APP_NAME}")
+        if frac > 0.02:
+            remaining = elapsed / frac - elapsed
+            self.lbl_eta.setText(f"{fmt_time(elapsed)} elapsed · about {fmt_time(remaining)} left")
+        else:
+            self.lbl_eta.setText(f"{fmt_time(elapsed)} elapsed")
+
+    def _on_done(self, ok, skipped, failed, cancelled):
+        total = fmt_time(time.monotonic() - self._t_start)
+        msg = f"{'Cancelled' if cancelled else 'Done'} · {ok} created"
+        if skipped:
+            msg += f" · {skipped} skipped"
+        if failed:
+            msg += f" · {failed} failed (details: Details / rawprep.log)"
+        msg += f" · {total}"
+        self.log(msg)
+        self.lbl_state.setText(msg)
+        self.lbl_eta.setText("")
+        self.setWindowTitle(APP_NAME)
+        if not cancelled:
+            self.pb_total.setValue(1000)
+        if failed and self.log_view.isHidden():
+            self._toggle_log()
+        QtWidgets.QApplication.alert(self)
+
+    def _on_worker_finished(self):
+        if self.worker is not None:
+            self.worker.deleteLater()
+        self.worker = None
+        self._update_buttons()
+
+    # ------------------------------------------------------------------ log
+    def log(self, text):
+        self.log_view.appendPlainText(text)
+        sb = self.log_view.verticalScrollBar()
+        sb.setValue(sb.maximum())
+
+    def _toggle_log(self):
+        show = self.log_view.isHidden()
+        self.log_view.setVisible(show)
+        self.btn_details.setText(("▾" if show else "▸") + "  Details")
+
+    # ------------------------------------------------------------------ preview
+    def _current_job(self):
+        it = self.tree.currentItem()
+        if it is None:
+            return None
+        key = it.data(self.C_FILE, Qt.ItemDataRole.UserRole)
+        info = self.infos.get(key)
+        if info is None:
+            return None
+        combo = self.tree.itemWidget(it, self.C_AUDIO)
+        chips = self.tree.itemWidget(it, self.C_CH)
+        a = int(combo.currentData()) if combo is not None else 0
+        names = info["audio"][a]["names"]
+        sel = chips.selected() if chips is not None and chips.buttons else list(range(len(names)))
+        return {"key": key, "src": self.sources[key], "info": info, "audio": a, "ch_names": names,
+                "channels": sel, "all_ch": len(sel) == len(names)}
+
+    def _rebuild_prev_files(self):
+        cur = self.tree.currentItem()
+        cur_key = cur.data(self.C_FILE, Qt.ItemDataRole.UserRole) if cur is not None else None
+        self.cmb_prev_file.blockSignals(True)
+        self.cmb_prev_file.clear()
+        for i in range(self.tree.topLevelItemCount()):
+            it = self.tree.topLevelItem(i)
+            key = it.data(self.C_FILE, Qt.ItemDataRole.UserRole)
+            if key in self.infos:
+                self.cmb_prev_file.addItem(self.sources[key]["name"], key)
+                self.cmb_prev_file.setItemData(self.cmb_prev_file.count() - 1,
+                                               self.sources[key].get("tip") or key, Qt.ItemDataRole.ToolTipRole)
+        self.cmb_prev_file.setCurrentIndex(self.cmb_prev_file.findData(cur_key) if cur_key else -1)
+        self.cmb_prev_file.blockSignals(False)
+
+    def _on_prev_file_changed(self, idx):
+        key = self.cmb_prev_file.itemData(idx)
+        it = self.items.get(key)
+        if it is not None and self.tree.currentItem() is not it:
+            self.tree.setCurrentItem(it)
+            self.tree.scrollToItem(it)
+
+    def _on_prev_track_changed(self, idx):
+        it = self.tree.currentItem()
+        if it is None or idx < 0:
+            return
+        combo = self.tree.itemWidget(it, self.C_AUDIO)
+        if combo is not None and combo.currentIndex() != idx:
+            combo.setCurrentIndex(idx)
+
+    def _update_solo_buttons(self):
+        while self.prev_solo_box.count():
+            item = self.prev_solo_box.takeAt(0)
+            w = item.widget()
+            if w is not None:
+                w.hide()
+                w.setParent(None)
+                w.deleteLater()
+        self.prev_solo_btns = []
+        job = self._current_job()
+        if job is None:
+            return
+        for i, n in enumerate(job["ch_names"]):
+            b = tip(QtWidgets.QPushButton(ch_short(n)), f"Solo: {CH_LONG.get(n, 'channel')}",
+                    "Plays only this channel – handy to find the dialogue (usually C).")
+            b.setObjectName("chip")
+            b.setCursor(Qt.CursorShape.PointingHandCursor)
+            b.clicked.connect(lambda _=False, idx=i: self._preview("solo", idx))
+            self.prev_solo_box.addWidget(b)
+            self.prev_solo_btns.append(b)
+
+    def _update_preview_panel(self, *_):
+        job = self._current_job()
+        self.cmb_prev_file.blockSignals(True)
+        self.cmb_prev_file.setCurrentIndex(self.cmb_prev_file.findData(job["key"]) if job else -1)
+        self.cmb_prev_file.blockSignals(False)
+        self.cmb_prev_track.blockSignals(True)
+        self.cmb_prev_track.clear()
+        if job is not None:
+            for a in job["info"]["audio"]:
+                self.cmb_prev_track.addItem(audio_label(a), a["a"])
+            self.cmb_prev_track.setCurrentIndex(job["audio"])
+        self.cmb_prev_track.blockSignals(False)
+        self._update_solo_buttons()
+        if job is None:
+            self.lbl_src_info.setText("")
+            if self._prev_key is not None:
+                self._stop_preview()
+                self.poster.clear()
+                self.strip.reset(0)
+            self._prev_key = None
+            self._update_buttons()
+            return
+        info = job["info"]
+        self.lbl_src_info.setText(video_summary(info))
+        if self._prev_key != job["key"]:
+            self._stop_preview()
+            self._prev_key = job["key"]
+            dur = info["duration"] or 0
+            self.strip.reset(dur)
+            self.strip.set_window(dur / 3 if dur > 90 else 0, float(self.cmb_prev_len.currentData()))
+            self._load_strip(job)
+            self._grab_poster()
+        self._update_buttons()
+
+    def _load_strip(self, job):
+        key = job["key"]
+        cache = self._strip_cache.setdefault(key, {})
+        for i, data in cache.items():
+            self.strip.set_thumb(i, data)
+        todo = [(i, t) for i, t in self.strip.thumb_times() if i not in cache]
+        if not todo:
+            return
+        for th in self.frame_threads:
+            if getattr(th, "kind", "") == "strip":
+                th.stop.set()
+        self._frame_req += 1
+        th = FrameThread(self._frame_req, job["src"], todo, 200, self)
+        th.kind = "strip"
+        th.key = key
+        th.frame.connect(lambda req, i, data, key=key: self._on_strip_frame(key, i, data))
+        th.finished.connect(lambda th=th: self.frame_threads.remove(th) if th in self.frame_threads else None)
+        self.frame_threads.append(th)
+        th.start()
+
+    def _on_strip_frame(self, key, i, data):
+        if data:
+            self._strip_cache.setdefault(key, {})[i] = data
+        if key == self._prev_key:
+            self.strip.set_thumb(i, data)
+
+    def _on_strip_moved(self, start):
+        if self.player is not None and self.video_stack.currentWidget() is not self.poster:
+            self._stop_preview()
+        self._poster_timer.start()
+
+    def _grab_poster(self):
+        job = self._current_job()
+        if job is None:
+            return
+        t = self.strip.start
+        self._frame_req += 1
+        req = self._frame_req
+        self._poster_req = req
+        th = FrameThread(req, job["src"], [("poster", t)], 960, self)
+        th.kind = "poster"
+        th.frame.connect(lambda r, _tag, data, t=t: self._on_poster(r, data, t))
+        th.finished.connect(lambda th=th: self.frame_threads.remove(th) if th in self.frame_threads else None)
+        self.frame_threads.append(th)
+        th.start()
+
+    def _on_poster(self, req, data, t):
+        if req != getattr(self, "_poster_req", None) or self.preview_threads:
+            return
+        if data:
+            self.poster.set_image(data, fmt_time(t))
+        else:
+            self.poster.clear("No picture at this position")
+        if self.video_stack.currentWidget() is not self.poster and (
+                self.player is None or self.player.source().isEmpty()):
+            self.video_stack.setCurrentWidget(self.poster)
+
+    def _on_volume(self, v):
+        if self.audio_out is not None:
+            self.audio_out.setVolume(v / 100.0)
+
+    def _ensure_player(self):
+        if self.player is None and QTMM_OK:
+            try:
+                self.audio_out = QAudioOutput(self)
+                self.audio_out.setVolume(self.sl_vol.value() / 100.0)
+                self.player = QMediaPlayer(self)
+                self.player.setAudioOutput(self.audio_out)
+                if self.video_widget is not None:
+                    self.player.setVideoOutput(self.video_widget)
+                self.player.positionChanged.connect(self._on_player_pos)
+                self.player.durationChanged.connect(self._on_player_dur)
+                self.player.playbackStateChanged.connect(self._on_player_state)
+                self.player.errorOccurred.connect(self._on_player_error)
+            except Exception as e:
+                self.player = None
+                self.log(f"QtMultimedia not usable ({e}), using ffplay.")
+        return self.player
+
+    def _preview(self, mode, solo_idx=None):
+        job = self._current_job()
+        if job is None:
+            return
+        if not FFMPEG:
+            self.log("ERROR: ffmpeg not found.")
+            return
+        if not QTMM_OK and not FFPLAY:
+            self.lbl_prev_state.setText("Playback not possible (QtMultimedia and ffplay missing).")
+            return
+        opts = self._collect_opts()
+        needs_ai = mode == "result" and not self._is_passthrough()
+        if needs_ai and self.worker is not None:
+            self.lbl_prev_state.setText("The AI preview is possible again after the export.")
+            return
+        if needs_ai:
+            missing = ai_missing()
+            if missing:
+                self.lbl_prev_state.setText("AI preview not possible: packages missing (run the setup again).")
+                return
+        dur = job["info"]["duration"] or float(self.cmb_prev_len.currentData())
+        length = min(float(self.cmb_prev_len.currentData()), dur)
+        start = float(min(self.strip.start, max(0.0, dur - length)))
+        with_video = self.cb_prev_video.isChecked() and self.cb_prev_video.isEnabled()
+        self._stop_preview()
+        for th in self.preview_threads:
+            th.cancel()
+        self._prev_req += 1
+        self._prev_clip_start = start
+        self._prev_len = length
+        out = self.prev_dir / f"prev_{self._prev_req}"
+        self.lbl_prev_state.setText("AI separation …" if needs_ai else "Preparing …")
+        set_state(self.lbl_prev_state, "")
+        self.video_stack.setCurrentWidget(self.poster)
+        self.poster.set_busy("AI separation …" if needs_ai else "Preparing preview …", 0.0 if needs_ai else -1)
+        th = PreviewThread(self._prev_req, job, start, length, mode, solo_idx, opts, self.separator, out,
+                           with_video, self)
+        th.ready.connect(self._on_preview_ready)
+        th.failed.connect(self._on_preview_failed)
+        th.progress.connect(self._on_preview_progress)
+        th.log.connect(self.log)
+        th.done.connect(self._on_preview_thread_done)
+        self.preview_threads.append(th)
+        self._update_buttons()
+        th.start()
+
+    def _on_preview_progress(self, req, text, frac):
+        if req == self._prev_req:
+            pct = f" {int(frac * 100)} %" if frac is not None and frac >= 0 else ""
+            self.lbl_prev_state.setText(text + pct)
+            self.poster.set_busy(text, frac)
+
+    def _on_preview_thread_done(self, th):
+        th.wait()
+        if th in self.preview_threads:
+            self.preview_threads.remove(th)
+        th.deleteLater()
+        if not self.preview_threads:
+            self.poster.set_busy(None)
+        self._update_buttons()
+
+    def _on_preview_ready(self, req, path, desc, has_video, ab):
+        if req != self._prev_req:
+            return
+        self._cleanup_preview_files(keep=path)
+        self.poster.set_busy(None)
+        loop = self.cb_prev_loop.isChecked()
+        self.seg_ab.setVisible(ab)
+        self.seg_ab.set_value("0")
+        if self._ensure_player() is not None:
+            if has_video and self.video_widget is not None:
+                self.video_stack.setCurrentWidget(self.video_widget)
+            else:
+                self.video_stack.setCurrentWidget(self.poster)
+            self.player.setLoops(-1 if loop else 1)
+            self.player.setSource(QtCore.QUrl.fromLocalFile(path))
+            if ab and hasattr(self.player, "setActiveAudioTrack"):
+                try:
+                    self.player.setActiveAudioTrack(0)
+                except Exception:
+                    pass
+            elif ab:
+                self.seg_ab.hide()
+            self.player.play()
+        elif FFPLAY:
+            args = [FFPLAY, "-autoexit", "-loglevel", "quiet", "-window_title", f"{APP_NAME} preview"]
+            if not has_video:
+                args.append("-nodisp")
+            if loop:
+                args += ["-loop", "0"]
+            self.seg_ab.hide()
+            self._ffplay = subprocess.Popen(args + [path], creationflags=CREATE_NO_WINDOW)
+        self.lbl_prev_state.setText(f"▶ {desc}")
+        set_state(self.lbl_prev_state, "ok")
+
+    def _on_preview_failed(self, req, msg):
+        if req == self._prev_req:
+            self.poster.set_busy(None)
+            self.lbl_prev_state.setText("Preview failed (see Details)")
+            set_state(self.lbl_prev_state, "error")
+            self.log(f"Preview error: {msg}")
+
+    def _ab_changed(self, key):
+        if self.player is not None and hasattr(self.player, "setActiveAudioTrack"):
+            try:
+                self.player.setActiveAudioTrack(int(key))
+            except Exception as e:
+                self.log(f"A/B switch failed: {e}")
+
+    def _toggle_play(self):
+        fw = QtWidgets.QApplication.focusWidget()
+        if isinstance(fw, (QtWidgets.QLineEdit, QtWidgets.QPlainTextEdit)) or (
+                isinstance(fw, QtWidgets.QComboBox) and fw.isEditable()):
+            return
+        if self.player is None or self.player.source().isEmpty():
+            if self.btn_listen.isEnabled():
+                self._preview(self.seg_mode.value())
+            return
+        if self.player.playbackState() == QMediaPlayer.PlaybackState.PlayingState:
+            self.player.pause()
+        else:
+            self.player.play()
+
+    def _seek_clip(self, ms):
+        if self.player is not None:
+            self.player.setPosition(ms)
+
+    def _apply_loop(self, on):
+        if self.player is not None:
+            self.player.setLoops(-1 if on else 1)
+
+    def _on_player_pos(self, ms):
+        if not self.sl_clip.isSliderDown():
+            self.sl_clip.setValue(ms)
+        start = getattr(self, "_prev_clip_start", 0.0)
+        total = self.player.duration() if self.player is not None else 0
+        self.lbl_clip.setText(f"{fmt_time(start + ms / 1000)} / {fmt_time(start + total / 1000)}")
+        if self.player is not None and self.player.playbackState() == QMediaPlayer.PlaybackState.PlayingState:
+            self.strip.set_playhead(start + ms / 1000)
+
+    def _on_player_dur(self, ms):
+        self.sl_clip.setRange(0, max(0, ms))
+        self._on_player_pos(self.player.position() if self.player is not None else 0)
+
+    def _on_player_state(self, state):
+        playing = state == QMediaPlayer.PlaybackState.PlayingState
+        self.btn_prev_play.setText("❚❚" if playing else "▶")
+        if not playing:
+            self.strip.set_playhead(None)
+
+    def _on_player_error(self, *args):
+        if self.player is not None and self.player.errorString():
+            self.log(f"Playback error: {self.player.errorString()}")
+
+    def _stop_preview(self):
+        if self.player is not None:
+            self.player.stop()
+            self.player.setSource(QtCore.QUrl())
+        if self._ffplay is not None and self._ffplay.poll() is None:
+            self._ffplay.kill()
+        self._ffplay = None
+        self.sl_clip.setRange(0, 0)
+        self.lbl_clip.setText("–:–– / –:––")
+        self.seg_ab.hide()
+        self.strip.set_playhead(None)
+        self.video_stack.setCurrentWidget(self.poster)
+        if not self.preview_threads:
+            self.poster.set_busy(None)
+            if self.lbl_prev_state.text().startswith("▶"):
+                self.lbl_prev_state.setText("■ Stopped")
+                set_state(self.lbl_prev_state, "")
+
+    def _cleanup_preview_files(self, keep=None):
+        for f in self.prev_dir.glob("prev_*"):
+            if keep and str(f) == str(keep):
+                continue
+            try:
+                f.unlink()
+            except OSError:
+                pass
+
+    def showEvent(self, e):
+        super().showEvent(e)
+        set_dark_titlebar(self, self.c["dark"])
+
+    def closeEvent(self, e):
+        if self.worker is not None:
+            r = QtWidgets.QMessageBox.question(self, APP_NAME, "An export is still running. Cancel it and close?")
+            if r != QtWidgets.QMessageBox.StandardButton.Yes:
+                e.ignore()
+                return
+            self.worker.cancel()
+            self.worker.wait(15000)
+        for th in list(self.probe_threads) + list(self.scan_threads):
+            th.wait(5000)
+        for th in list(self.preview_threads):
+            th.cancel()
+            th.wait(30000)
+        for th in list(self.frame_threads):
+            th.stop.set()
+            th.wait(5000)
+        self._stop_preview()
+        if self.player is not None:
+            self.player.setSource(QtCore.QUrl())
+        shutil.rmtree(self.session_dir, ignore_errors=True)
+        self._save_settings()
+        e.accept()
+        restart = getattr(self, "_restart_path", None)
+        if restart:
+            try:
+                subprocess.Popen([sys.executable, restart], cwd=str(Path(restart).parent), close_fds=True)
+            except OSError as ex:
+                write_log_file(f"Restart after update failed: {ex}")
+
+
+def _excepthook(etype, value, tb):
+    text = "".join(traceback.format_exception(etype, value, tb))
+    write_log_file("Unexpected error:\n" + text)
+    try:
+        QtWidgets.QMessageBox.critical(None, APP_NAME, f"Unexpected error:\n{value}\n\nDetails in {LOG_PATH.name}")
+    except Exception:
+        pass
+
+
+def setup_cli(argv):
+    """Used by the setup: '--check' prints the environment, '--download-model'
+    fetches the standard model so the first run does not have to."""
+    if "--check" in argv:
+        import torch
+        import demucs.apply  # noqa: F401
+        import demucs.states  # noqa: F401
+        import soundfile  # noqa: F401
+        gpu = "none"
+        if torch.cuda.is_available():
+            try:
+                (torch.ones(8, device="cuda") * 2).sum().item()
+                gpu = torch.cuda.get_device_name(0)
+            except Exception as e:
+                gpu = f"not usable ({str(e).splitlines()[0][:80]})"
+        print(f"torch {torch.__version__} · GPU: {gpu} · ffmpeg: {'ok' if FFMPEG else 'MISSING'}")
+        return 0
+    if "--download-model" in argv:
+        MODEL_DIR.mkdir(exist_ok=True)
+        for name in MODELS_FAST:
+            path = MODEL_DIR / name
+            if path.is_file():
+                print(f"{name}: already there")
+                continue
+            print(f"Downloading {name} …")
+            download_file(MODEL_URL + name, path)
+        return 0
+    return None
+
+
+def main():
+    rc = setup_cli(sys.argv[1:])
+    if rc is not None:
+        sys.exit(rc)
+    sys.excepthook = _excepthook
+    if WIN:
+        try:   # own taskbar entry instead of being grouped with other pythonw apps
+            import ctypes
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(APP_ID)
+        except Exception:
+            pass
+    app = QtWidgets.QApplication(sys.argv)
+    app.setOrganizationName(ORG_NAME)
+    app.setApplicationName(APP_NAME)
+    icon = APP_DIR / "icon.ico"
+    if icon.is_file():
+        app.setWindowIcon(QtGui.QIcon(str(icon)))
+    app.setStyle("Fusion")
+    font = QtGui.QFont()
+    font.setFamilies(["Segoe UI Variable Text", "Segoe UI", "Inter", "Arial"])
+    font.setPointSize(10)
+    app.setFont(font)
+    win = MainWindow()
+    win.show()
+    if len(sys.argv) > 1:
+        win.add_paths(sys.argv[1:])
+    rc = app.exec()
+    # quit right away: background checks (PyPI / GitHub) may still be waiting for the network
+    try:
+        sys.stdout.flush()
+        sys.stderr.flush()
+    except Exception:
+        pass
+    os._exit(rc)
+
+
+if __name__ == "__main__":
+    main()

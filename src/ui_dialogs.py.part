@@ -1,0 +1,859 @@
+# ----------------------------------------------------------------------------
+# UI: Blu-ray title picker
+# ----------------------------------------------------------------------------
+
+class ScanThread(QtCore.QThread):
+    scanned = Signal(object, object)   # discs, errors
+
+    def __init__(self, bdmvs, parent=None):
+        super().__init__(parent)
+        self.bdmvs = list(bdmvs)
+
+    def run(self):
+        discs, errors = [], []
+        for b in self.bdmvs:
+            try:
+                d = scan_disc(b)
+                if d["titles"]:
+                    discs.append(d)
+                else:
+                    errors.append(f"{b}: no titles found")
+            except Exception as e:
+                errors.append(f"{b}: {e}")
+                write_log_file(f"Blu-ray scan failed: {b}\n{traceback.format_exc()}")
+        self.scanned.emit(discs, errors)
+
+
+def _title_order(t):
+    kind = t.get("kind")
+    hidden = 1 if (t.get("short") or t.get("dup_of")) else 0
+    rank = {"main": 0, "episode": 1, "playall": 2}.get(kind, 3)
+    return (hidden, rank, t["id"] if rank in (1,) else "", -t["duration"], t["id"])
+
+
+class BluRayDialog(QtWidgets.QDialog):
+    """Lists the playlists of one or more Blu-ray folders; the user ticks the titles to convert."""
+    C_TITLE, C_LEN, C_AUDIO, C_SUBS, C_CLIPS, C_SIZE = range(6)
+
+    def __init__(self, parent, discs, list_dir, colors):
+        super().__init__(parent)
+        self.setWindowTitle(f"{APP_NAME} – Blu-ray titles")
+        self.resize(1180, 660)
+        self.discs, self.list_dir, self.c = discs, Path(list_dir), colors
+        self.srcs = {}
+        self._req = 0
+        self._threads = []
+        lay = QtWidgets.QVBoxLayout(self)
+        lay.setContentsMargins(22, 18, 22, 18)
+        lay.setSpacing(12)
+        lay.addWidget(label("Blu-ray titles", "h2"))
+        n_disc = len(discs)
+        sub = (f"{discs[0]['label']}" if n_disc == 1 else f"{n_disc} discs") + \
+            "  ·  Tick what you want to convert. Menus, logos and copies are hidden."
+        sl = label(sub, "sub")
+        sl.setWordWrap(True)
+        lay.addWidget(sl)
+
+        body = QtWidgets.QHBoxLayout()
+        body.setSpacing(14)
+        self.tree = QtWidgets.QTreeWidget()
+        self.tree.setColumnCount(6)
+        self.tree.setHeaderLabels(["TITLE", "LENGTH", "AUDIO", "SUBS", "CLIPS", "SIZE"])
+        self.tree.setRootIsDecorated(n_disc > 1)
+        self.tree.setUniformRowHeights(True)
+        self.tree.setAlternatingRowColors(True)
+        hdr = self.tree.header()
+        hdr.setStretchLastSection(False)
+        hdr.setSectionResizeMode(self.C_TITLE, QtWidgets.QHeaderView.ResizeMode.Interactive)
+        hdr.setSectionResizeMode(self.C_AUDIO, QtWidgets.QHeaderView.ResizeMode.Stretch)
+        self.tree.setColumnWidth(self.C_TITLE, 260)
+        self.tree.setColumnWidth(self.C_LEN, 76)
+        self.tree.setColumnWidth(self.C_SUBS, 90)
+        self.tree.setColumnWidth(self.C_CLIPS, 120)
+        self.tree.setColumnWidth(self.C_SIZE, 80)
+        tip(self.tree, "Titles", "Each title is a playlist of the disc. 'Main feature' is the longest one. "
+                                 "Click a row to see a frame of it on the right.")
+        body.addWidget(self.tree, 1)
+
+        side = QtWidgets.QVBoxLayout()
+        side.setSpacing(10)
+        self.poster = PosterView()
+        self.poster.set_colors(colors)
+        self.poster.setFixedSize(340, 191)
+        self.poster.set_text("Select a title")
+        side.addWidget(self.poster)
+        self.info = label("", "info")
+        self.info.setWordWrap(True)
+        self.info.setTextFormat(Qt.TextFormat.RichText)
+        self.info.setAlignment(Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignLeft)
+        self.info.setFixedWidth(340)
+        side.addWidget(self.info, 1)
+        body.addLayout(side)
+        lay.addLayout(body, 1)
+
+        bot = QtWidgets.QHBoxLayout()
+        self.cb_all = QtWidgets.QCheckBox("Show short titles and copies")
+        tip(self.cb_all, "Show everything", f"Also lists titles shorter than {int(SHORT_TITLE)} s (menus, logos, "
+                                            "trailers) and playlists that are exact copies of another one.")
+        self.cb_all.toggled.connect(self._apply_filter)
+        bot.addWidget(self.cb_all)
+        bot.addStretch(1)
+        self.lbl_sel = label("", "muted")
+        bot.addWidget(self.lbl_sel)
+        bot.addSpacing(10)
+        cancel = QtWidgets.QPushButton("Cancel")
+        cancel.clicked.connect(self.reject)
+        self.btn_add = QtWidgets.QPushButton("Add")
+        self.btn_add.setObjectName("primary")
+        self.btn_add.setMinimumWidth(170)
+        self.btn_add.clicked.connect(self.accept)
+        bot.addWidget(cancel)
+        bot.addWidget(self.btn_add)
+        lay.addLayout(bot)
+
+        self._fill()
+        self.tree.itemChanged.connect(self._count)
+        self.tree.currentItemChanged.connect(self._on_current)
+        self._apply_filter()
+        first = self._first_checked()
+        if first is not None:
+            self.tree.setCurrentItem(first)
+        self._count()
+
+    # -- content
+    def _fill(self):
+        episodes = any(t.get("kind") == "episode" for d in self.discs for t in d["titles"])
+        longest = None
+        if not episodes:
+            mains = [(di, t) for di, d in enumerate(self.discs) for t in d["titles"] if t.get("kind") == "main"]
+            if mains:
+                longest = max(mains, key=lambda x: x[1]["duration"])
+        self.tree.blockSignals(True)
+        multi = len(self.discs) > 1
+        for di, d in enumerate(self.discs):
+            parent = None
+            if multi:
+                parent = QtWidgets.QTreeWidgetItem([d["label"]])
+                f = parent.font(0)
+                f.setBold(True)
+                parent.setFont(0, f)
+                parent.setFlags(parent.flags() | Qt.ItemFlag.ItemIsAutoTristate | Qt.ItemFlag.ItemIsUserCheckable)
+                parent.setToolTip(0, d["bdmv"])
+                self.tree.addTopLevelItem(parent)
+                parent.setFirstColumnSpanned(True)
+                parent.setExpanded(True)
+            for ti in sorted(range(len(d["titles"])), key=lambda i: _title_order(d["titles"][i])):
+                t = d["titles"][ti]
+                tag = title_tag(t)
+                it = QtWidgets.QTreeWidgetItem([
+                    f"{t['id']}" + (f"   ·  {tag}" if tag else ""), fmt_time(t["duration"]),
+                    bd_audio_summary(t), ", ".join(dict.fromkeys(s["lang"] for s in t["subs"])) or "–",
+                    ", ".join(t["clips"][:3]) + (f" +{len(t['clips']) - 3}" if len(t["clips"]) > 3 else ""),
+                    fmt_size(t.get("size"))])
+                it.setData(0, Qt.ItemDataRole.UserRole, (di, ti))
+                it.setFlags(it.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+                pre = (t.get("kind") == "episode") if episodes else (longest is not None and longest == (di, t))
+                it.setCheckState(0, Qt.CheckState.Checked if pre else Qt.CheckState.Unchecked)
+                if t.get("kind") in ("main", "episode"):
+                    it.setForeground(0, QtGui.QBrush(QtGui.QColor(self.c["accent_text"])))
+                if t.get("short") or t.get("dup_of"):
+                    for col in range(6):
+                        it.setForeground(col, QtGui.QBrush(QtGui.QColor(self.c["muted"])))
+                for col in range(1, 6):
+                    it.setTextAlignment(col, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+                it.setToolTip(self.C_AUDIO, "<br>".join(
+                    f"{k + 1} · {a['lang']} ({LANG_NAMES.get(a['lang'], a['lang'])}) · {a['codec']} · {a['layout']}"
+                    for k, a in enumerate(t["audio"])) or "")
+                if parent is not None:
+                    parent.addChild(it)
+                else:
+                    self.tree.addTopLevelItem(it)
+        self.tree.blockSignals(False)
+
+    def _title_items(self):
+        out = []
+        it = QtWidgets.QTreeWidgetItemIterator(self.tree)
+        while it.value():
+            item = it.value()
+            if item.data(0, Qt.ItemDataRole.UserRole) is not None:
+                out.append(item)
+            it += 1
+        return out
+
+    def _first_checked(self):
+        for it in self._title_items():
+            if it.checkState(0) == Qt.CheckState.Checked:
+                return it
+        items = [i for i in self._title_items() if not i.isHidden()]
+        return items[0] if items else None
+
+    def _apply_filter(self, *_):
+        show = self.cb_all.isChecked()
+        for it in self._title_items():
+            di, ti = it.data(0, Qt.ItemDataRole.UserRole)
+            t = self.discs[di]["titles"][ti]
+            hide = (t.get("short") or t.get("dup_of")) and not show
+            if hide and it.checkState(0) == Qt.CheckState.Checked:
+                hide = False
+            it.setHidden(bool(hide))
+        for i in range(self.tree.topLevelItemCount()):   # disc rows without visible titles
+            top = self.tree.topLevelItem(i)
+            if top.data(0, Qt.ItemDataRole.UserRole) is None and top.childCount():
+                top.setHidden(all(top.child(k).isHidden() for k in range(top.childCount())))
+        self._count()
+
+    def _count(self, *_):
+        sel = self.selected()
+        total = sum(t["duration"] for _, t in sel)
+        hidden = sum(1 for i in self._title_items() if i.isHidden())
+        self.lbl_sel.setText(f"{len(sel)} selected · {fmt_time(total)}" + (f"  ·  {hidden} hidden" if hidden else ""))
+        self.btn_add.setText(f"Add {len(sel)} title{'s' if len(sel) != 1 else ''}")
+        self.btn_add.setEnabled(bool(sel))
+
+    def selected(self):
+        out = []
+        for it in self._title_items():
+            if it.checkState(0) == Qt.CheckState.Checked:
+                di, ti = it.data(0, Qt.ItemDataRole.UserRole)
+                out.append((self.discs[di], self.discs[di]["titles"][ti]))
+        return out
+
+    def source_for(self, disc, t):
+        key = (disc["bdmv"], t["id"])
+        if key not in self.srcs:
+            self.srcs[key] = bd_source(disc, t, self.list_dir)
+        return self.srcs[key]
+
+    # -- side panel
+    def _on_current(self, cur, _prev=None):
+        data = cur.data(0, Qt.ItemDataRole.UserRole) if cur is not None else None
+        if data is None:
+            return
+        di, ti = data
+        d, t = self.discs[di], self.discs[di]["titles"][ti]
+        tag = title_tag(t)
+        lines = [f"<span style='font-size:15px; color:{self.c['text']}'><b>Title {t['id']}</b></span>"
+                 + (f" &nbsp;·&nbsp; <span style='color:{self.c['accent_text']}'>{_esc(tag)}</span>" if tag else ""),
+                 f"{fmt_time(t['duration'])} &nbsp;·&nbsp; {fmt_size(t.get('size'))} &nbsp;·&nbsp; "
+                 f"{len(t['clips'])} clip{'s' if len(t['clips']) != 1 else ''} ({_esc(', '.join(t['clips'][:6]))})"]
+        if t.get("video"):
+            lines.append(f"<br><b>Video</b> &nbsp;{_esc(t['video'].get('codec', ''))} {_esc(t['video'].get('res', ''))}")
+        if t["audio"]:
+            lines.append("<br><b>Audio</b>")
+            for k, a in enumerate(t["audio"]):
+                lines.append(f"{k + 1} &nbsp;·&nbsp; {_esc(LANG_NAMES.get(a['lang'], a['lang']))} "
+                             f"<span style='color:{self.c['muted']}'>({a['lang']})</span> &nbsp;·&nbsp; "
+                             f"{_esc(a['codec'])} &nbsp;·&nbsp; {_esc(a['layout'])}")
+        if t["subs"]:
+            lines.append(f"<br><b>Subtitles</b> &nbsp;{_esc(', '.join(s['lang'] for s in t['subs']))}")
+        if t.get("no_playlist"):
+            lines.append("<br>No playlist found – this is a single clip.")
+        lines.append(f"<br><span style='color:{self.c['muted']}'>{_esc(d['label'])}</span>")
+        self.info.setText("<br>".join(lines))
+        self._req += 1
+        self.poster.img = None
+        self.poster.set_busy("Loading frame …")
+        th = FrameThread(self._req, self.source_for(d, t), [(0, max(0.0, t["duration"] * 0.3))], 480, self)
+        th.frame.connect(self._on_frame)
+        th.finished.connect(lambda th=th: self._threads.remove(th) if th in self._threads else None)
+        self._threads.append(th)
+        th.start()
+
+    def _on_frame(self, req, _tag, data):
+        if req != self._req:
+            return
+        self.poster.set_busy(None)
+        if data:
+            self.poster.set_image(data)
+        else:
+            self.poster.clear("No picture")
+
+    def done(self, r):
+        for th in list(self._threads):
+            th.wait(3000)
+        super().done(r)
+
+    def showEvent(self, e):
+        super().showEvent(e)
+        set_dark_titlebar(self, self.c["dark"])
+
+
+# ----------------------------------------------------------------------------
+# UI: settings (appearance, help, updates)
+# ----------------------------------------------------------------------------
+
+def theme_preview(base, accent, w=96, h=58):
+    """Small picture of a color set for the theme cards."""
+    c = theme_colors(CUSTOM_THEME, accent, base)
+    pm = QtGui.QPixmap(w * 2, h * 2)
+    pm.setDevicePixelRatio(2)
+    pm.fill(Qt.GlobalColor.transparent)
+    p = QtGui.QPainter(pm)
+    p.setRenderHint(AA)
+    r = QtCore.QRectF(0.5, 0.5, w - 1, h - 1)
+    p.setPen(QtGui.QPen(QtGui.QColor(c["border"]), 1))
+    p.setBrush(QtGui.QColor(c["bg"]))
+    p.drawRoundedRect(r, 8, 8)
+    p.setBrush(QtGui.QColor(c["panel"]))
+    p.drawRoundedRect(QtCore.QRectF(7, 7, w * 0.55, h - 14), 5, 5)
+    p.drawRoundedRect(QtCore.QRectF(w * 0.55 + 12, 7, w * 0.45 - 19, h - 14), 5, 5)
+    p.setPen(Qt.PenStyle.NoPen)
+    p.setBrush(QtGui.QColor(c["text"]))
+    p.drawRoundedRect(QtCore.QRectF(12, 13, w * 0.3, 4), 2, 2)
+    p.setBrush(QtGui.QColor(c["muted"]))
+    p.drawRoundedRect(QtCore.QRectF(12, 22, w * 0.42, 3), 1.5, 1.5)
+    p.drawRoundedRect(QtCore.QRectF(12, 29, w * 0.36, 3), 1.5, 1.5)
+    p.setBrush(QtGui.QColor(c["accent"]))
+    p.drawRoundedRect(QtCore.QRectF(w * 0.55 + 16, h - 20, w * 0.45 - 27, 8), 4, 4)
+    p.end()
+    return QtGui.QIcon(pm)
+
+
+def color_icon(col, size=16):
+    pm = QtGui.QPixmap(size * 2, size * 2)
+    pm.setDevicePixelRatio(2)
+    pm.fill(Qt.GlobalColor.transparent)
+    p = QtGui.QPainter(pm)
+    p.setRenderHint(AA)
+    p.setPen(QtGui.QPen(QtGui.QColor(127, 127, 127, 120), 1))
+    p.setBrush(QtGui.QColor(col))
+    p.drawRoundedRect(QtCore.QRectF(0.5, 0.5, size - 1, size - 1), 4, 4)
+    p.end()
+    return QtGui.QIcon(pm)
+
+
+class SettingsDialog(QtWidgets.QDialog):
+    def __init__(self, main, page=0):
+        super().__init__(main)
+        self.main = main
+        self.setWindowTitle(f"{APP_NAME} – Settings")
+        self.setModal(True)
+        self.resize(680, 640)
+        self.theme, self.accent = main.theme, main.accent
+        self.custom = dict(main.custom) if main.custom else None
+        self._threads = []
+        lay = QtWidgets.QVBoxLayout(self)
+        lay.setContentsMargins(24, 20, 24, 18)
+        lay.setSpacing(10)
+        hd = QtWidgets.QHBoxLayout()
+        hd.setSpacing(10)
+        self.logo = LogoMark(30)
+        self.logo.set_colors(main.c)
+        hd.addWidget(self.logo)
+        hd.addWidget(label("Settings", "h2"))
+        hd.addStretch(1)
+        lay.addLayout(hd)
+        self.tabs = QtWidgets.QTabWidget()
+        self.tabs.addTab(self._appearance(), "Appearance")
+        self.tabs.addTab(self._general(), "General")
+        self.tabs.addTab(self._updates(), "Updates")
+        lay.addWidget(self.tabs, 1)
+        bot = QtWidgets.QHBoxLayout()
+        bot.addWidget(label(f"{APP_NAME} {APP_VERSION}  ·  tfrog", "muted"))
+        bot.addStretch(1)
+        done = QtWidgets.QPushButton("Done")
+        done.setObjectName("primary")
+        done.setMinimumWidth(120)
+        done.clicked.connect(self.accept)
+        bot.addWidget(done)
+        lay.addLayout(bot)
+        self._sync()
+        self.tabs.setCurrentIndex(page)
+        if main.update_result:
+            self.show_result(main.update_result)
+        else:
+            QtCore.QTimer.singleShot(200, self._check)
+
+    # -- appearance
+    def _appearance(self):
+        outer = QtWidgets.QScrollArea()
+        outer.setObjectName("plain")
+        outer.setWidgetResizable(True)
+        outer.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        w = QtWidgets.QWidget()
+        w.setObjectName("cardInner")
+        outer.setWidget(w)
+        lay = QtWidgets.QVBoxLayout(w)
+        lay.setContentsMargins(2, 14, 8, 2)
+        lay.setSpacing(10)
+
+        lay.addWidget(section("Theme"))
+        grid = QtWidgets.QGridLayout()
+        grid.setHorizontalSpacing(6)
+        grid.setVerticalSpacing(4)
+        self.theme_group = QtWidgets.QButtonGroup(self)
+        self.theme_cards = {}
+        names = list(THEMES) + [CUSTOM_THEME]
+        for i, name in enumerate(names):
+            b = QtWidgets.QToolButton()
+            b.setText(name)
+            b.setObjectName("themecard")
+            b.setCheckable(True)
+            b.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextUnderIcon)
+            b.setCursor(Qt.CursorShape.PointingHandCursor)
+            b.setIconSize(QtCore.QSize(96, 58))
+            b.setFixedSize(112, 96)
+            b.clicked.connect(lambda _=False, n=name: self._pick_theme(n))
+            self.theme_group.addButton(b)
+            grid.addWidget(b, i // 5, i % 5)
+            self.theme_cards[name] = b
+        tip(self.theme_cards[CUSTOM_THEME], "Custom", "Your own colors – change any of them below.")
+        gw = QtWidgets.QHBoxLayout()
+        gw.addLayout(grid)
+        gw.addStretch(1)
+        lay.addLayout(gw)
+
+        lay.addSpacing(4)
+        lay.addWidget(section("Accent color"))
+        row = QtWidgets.QHBoxLayout()
+        row.setSpacing(8)
+        self.group = QtWidgets.QButtonGroup(self)
+        self.swatches = {}
+        for name, col in ACCENTS:
+            b = QtWidgets.QPushButton()
+            b.setObjectName("swatch")
+            b.setCheckable(True)
+            tip(b, name)
+            b.setCursor(Qt.CursorShape.PointingHandCursor)
+            b.setStyleSheet(f"background: {col};")
+            b.clicked.connect(lambda _=False, c=col: self._accent(c))
+            self.group.addButton(b)
+            row.addWidget(b)
+            self.swatches[col.lower()] = b
+        row.addSpacing(6)
+        self.btn_custom = tip(QtWidgets.QPushButton("Own …"), "Own accent color",
+                              "Pick any color for buttons, highlights, progress bars and the logo.")
+        self.btn_custom.setObjectName("chip")
+        self.btn_custom.clicked.connect(self._custom)
+        row.addWidget(self.btn_custom)
+        self.lbl_hex = label("", "mono")
+        row.addWidget(self.lbl_hex)
+        row.addStretch(1)
+        lay.addLayout(row)
+
+        lay.addSpacing(4)
+        head = QtWidgets.QHBoxLayout()
+        head.addWidget(section("Your colors"))
+        head.addStretch(1)
+        self.btn_copy = tip(QtWidgets.QPushButton("Copy"), "Copy colors",
+                            "Copies your colors as a short text – send it to a friend, they paste it here.")
+        self.btn_paste = tip(QtWidgets.QPushButton("Paste"), "Paste colors",
+                             "Uses colors that someone copied in RawPrep (text starting with “rawprep-colors:”).")
+        for b in (self.btn_copy, self.btn_paste):
+            b.setObjectName("chip")
+            b.setCursor(Qt.CursorShape.PointingHandCursor)
+            head.addWidget(b)
+        self.btn_copy.clicked.connect(self._copy_colors)
+        self.btn_paste.clicked.connect(self._paste_colors)
+        lay.addLayout(head)
+        cg = QtWidgets.QGridLayout()
+        cg.setHorizontalSpacing(10)
+        cg.setVerticalSpacing(8)
+        self.color_btns = {}
+        for i, (key, text) in enumerate(BASE_KEYS):
+            b = QtWidgets.QPushButton()
+            b.setObjectName("colorbtn")
+            b.setCursor(Qt.CursorShape.PointingHandCursor)
+            b.setMinimumWidth(130)
+            tip(b, text, "Click to change. The theme switches to “Custom”, lighter / darker shades follow by themselves.")
+            b.clicked.connect(lambda _=False, k=key, t=text: self._edit_color(k, t))
+            cg.addWidget(label(text, "field"), i // 2, (i % 2) * 2)
+            cg.addWidget(b, i // 2, (i % 2) * 2 + 1)
+            self.color_btns[key] = b
+        cg.setColumnStretch(1, 1)
+        cg.setColumnStretch(3, 1)
+        lay.addLayout(cg)
+        self.lbl_colors = label("", "hint")
+        self.lbl_colors.setWordWrap(True)
+        lay.addWidget(self.lbl_colors)
+        lay.addStretch(1)
+        reset = tip(QtWidgets.QPushButton("Reset appearance"), "Reset", "Dark theme, lime accent.")
+        reset.setObjectName("ghost")
+        reset.clicked.connect(self._reset)
+        rr = QtWidgets.QHBoxLayout()
+        rr.addWidget(reset)
+        rr.addStretch(1)
+        lay.addLayout(rr)
+        self._refresh_cards()
+        return outer
+
+    def _base(self):
+        return theme_base(self.theme, self.custom)
+
+    def _refresh_cards(self):
+        for name, b in self.theme_cards.items():
+            base = (self.custom or self._base()) if name == CUSTOM_THEME else THEMES[name]
+            b.setIcon(theme_preview(base, self.accent))
+
+    def _apply(self):
+        self.main.apply_theme(self.theme, self.accent, custom=self.custom if self.theme == CUSTOM_THEME else None)
+        self.logo.set_colors(self.main.c)
+        set_dark_titlebar(self, self.main.c["dark"])
+        self._sync()
+
+    def _pick_theme(self, name):
+        if name == CUSTOM_THEME and not self.custom:
+            self.custom = dict(self._base())        # start from the colors you see now
+        self.theme = name
+        self._apply()
+
+    def _edit_color(self, key, text):
+        base = dict(self._base())
+        col = QtWidgets.QColorDialog.getColor(QtGui.QColor(base[key]), self, text)
+        if not col.isValid():
+            return
+        base[key] = col.name().lower()
+        self.custom = base
+        self.theme = CUSTOM_THEME
+        self._apply()
+
+    def _copy_colors(self):
+        QtWidgets.QApplication.clipboard().setText(theme_code(self._base(), self.accent))
+        self.lbl_colors.setText("Copied – paste it anywhere (chat, notes …).")
+        set_state(self.lbl_colors, "ok")
+
+    def _paste_colors(self):
+        res = parse_theme_code(QtWidgets.QApplication.clipboard().text())
+        if not res:
+            self.lbl_colors.setText("The clipboard has no RawPrep colors (“rawprep-colors:#…,#…”).")
+            set_state(self.lbl_colors, "warn")
+            return
+        self.custom, self.accent = res
+        self.theme = CUSTOM_THEME
+        self._apply()
+        self.lbl_colors.setText("Colors pasted.")
+        set_state(self.lbl_colors, "ok")
+
+    def _reset(self):
+        self.theme, self.accent = DEFAULT_THEME, DEFAULT_ACCENT
+        self._apply()
+
+    def _sync(self):
+        for name, b in self.theme_cards.items():
+            b.setChecked(name == self.theme)
+        b = self.swatches.get(self.accent.lower())
+        self.group.setExclusive(False)
+        for s in self.swatches.values():
+            s.setChecked(False)
+        self.group.setExclusive(True)
+        if b:
+            b.setChecked(True)
+        self.lbl_hex.setText(self.accent.upper())
+        base = self._base()
+        for k, btn in self.color_btns.items():
+            btn.setIcon(color_icon(base[k]))
+            btn.setText("  " + base[k].upper())
+        self._refresh_cards()
+        if not self.lbl_colors.property("state"):
+            self.lbl_colors.setText("Theme: " + self.theme + ("  ·  your own colors" if self.theme == CUSTOM_THEME
+                                                              else "  ·  change any color to make it yours"))
+
+    def _accent(self, col):
+        self.accent = col
+        self._apply()
+
+    def _custom(self):
+        col = QtWidgets.QColorDialog.getColor(QtGui.QColor(self.accent), self, "Accent color")
+        if col.isValid():
+            self._accent(col.name())
+
+    # -- general
+    def _general(self):
+        w = QtWidgets.QWidget()
+        lay = QtWidgets.QVBoxLayout(w)
+        lay.setContentsMargins(2, 14, 2, 2)
+        lay.setSpacing(12)
+        lay.addWidget(section("Help"))
+        self.cb_tips = QtWidgets.QCheckBox("Show help when hovering over buttons and options")
+        tip(self.cb_tips, "Hover help", "Short explanations like this one. Turn off once you know the app.")
+        self.cb_tips.setChecked(self.main.tip_filter.enabled)
+        self.cb_tips.toggled.connect(self.main.set_tooltips)
+        lay.addWidget(self.cb_tips)
+        lay.addSpacing(6)
+        lay.addWidget(section("Updates"))
+        self.cb_app_auto = QtWidgets.QCheckBox("Look for new RawPrep versions (on start and every 2 hours)")
+        tip(self.cb_app_auto, "New app versions", "If there is one, the button at the bottom right lights up. "
+                                                  "Nothing is installed without asking.")
+        self.cb_app_auto.setChecked(self.main.settings.value("auto_app_update", "true") == "true")
+        self.cb_app_auto.toggled.connect(self._app_auto)
+        lay.addWidget(self.cb_app_auto)
+        self.cb_auto = QtWidgets.QCheckBox("Look for updates of PyTorch, Demucs, FFmpeg and the AI models (weekly)")
+        tip(self.cb_auto, "Automatic update check", "Checks in the background. If something can be updated, "
+                                                    "the Settings button lights up – nothing is installed "
+                                                    "without asking.")
+        self.cb_auto.setChecked(self.main.settings.value("auto_update", "true") == "true")
+        self.cb_auto.toggled.connect(lambda on: self.main.settings.setValue("auto_update", "true" if on else "false"))
+        lay.addWidget(self.cb_auto)
+        lay.addSpacing(6)
+        lay.addWidget(section("About"))
+        about = label(f"{APP_NAME} {APP_VERSION} by tfrog – formerly MOV Maker / StemMOV.<br>"
+                      f"Separation models: MVSEP CDX23 by ZFTurbo (Demucs 4).", "hint")
+        about.setWordWrap(True)
+        lay.addWidget(about)
+        links = QtWidgets.QHBoxLayout()
+        for text, url in ((f"github.com/{UPDATE_REPO}", REPO_PAGE), ("tfrog.de", "https://tfrog.de")):
+            b = QtWidgets.QPushButton(text)
+            b.setObjectName("link")
+            b.setCursor(Qt.CursorShape.PointingHandCursor)
+            b.clicked.connect(lambda _=False, u=url: QtGui.QDesktopServices.openUrl(QtCore.QUrl(u)))
+            links.addWidget(b)
+        links.addStretch(1)
+        lay.addLayout(links)
+        lay.addStretch(1)
+        return w
+
+    def _app_auto(self, on):
+        self.main.settings.setValue("auto_app_update", "true" if on else "false")
+        if on:
+            self.main._app_timer.start()
+        else:
+            self.main._app_timer.stop()
+
+    # -- updates
+    def _updates(self):
+        w = QtWidgets.QWidget()
+        lay = QtWidgets.QVBoxLayout(w)
+        lay.setContentsMargins(2, 14, 2, 2)
+        lay.setSpacing(10)
+        lay.addWidget(section("App"))
+        arow = QtWidgets.QHBoxLayout()
+        info = self.main.app_update
+        self.lbl_app = label(f"RawPrep {APP_VERSION}" + (f"  ·  {info.get('version')} is available"
+                                                          if info and info.get("newer") else ""), "hint")
+        set_state(self.lbl_app, "ok" if info and info.get("newer") else "")
+        arow.addWidget(self.lbl_app, 1)
+        b = tip(QtWidgets.QPushButton("Update app" if info and info.get("newer") else "Check for new version"),
+                "app_update")
+        b.setObjectName("chip")
+        b.setCursor(Qt.CursorShape.PointingHandCursor)
+        b.clicked.connect(lambda: (self.accept(), self.main._check_app_update(manual=True)))
+        arow.addWidget(b)
+        lay.addLayout(arow)
+        lay.addSpacing(6)
+        head = QtWidgets.QHBoxLayout()
+        head.addWidget(section("Components"))
+        head.addStretch(1)
+        self.lbl_checked = label("", "muted")
+        head.addWidget(self.lbl_checked)
+        self.btn_check = tip(QtWidgets.QPushButton("Check now"), "Check now",
+                             "Asks PyPI and GitHub for newer versions. Nothing is installed yet.")
+        self.btn_check.setObjectName("chip")
+        self.btn_check.clicked.connect(self._check)
+        head.addWidget(self.btn_check)
+        lay.addLayout(head)
+        self.comp = QtWidgets.QTreeWidget()
+        self.comp.setHeaderLabels(["COMPONENT", "INSTALLED", "AVAILABLE", ""])
+        self.comp.setRootIsDecorated(False)
+        self.comp.setUniformRowHeights(True)
+        self.comp.setColumnWidth(0, 170)
+        self.comp.setColumnWidth(1, 120)
+        self.comp.setColumnWidth(2, 120)
+        self.comp.setMinimumHeight(170)
+        tip(self.comp, "Components", "Tick what you want to update. Updates are installed in a separate window "
+                                     "after RawPrep closes; the app restarts by itself.")
+        self.comp.itemChanged.connect(self._sync_install)
+        lay.addWidget(self.comp)
+        row = QtWidgets.QHBoxLayout()
+        self.lbl_upd = label("", "hint")
+        self.lbl_upd.setWordWrap(True)
+        row.addWidget(self.lbl_upd, 1)
+        self.btn_install = tip(QtWidgets.QPushButton("Install selected"), "Install selected",
+                               "RawPrep closes, a window installs the updates, then RawPrep starts again.")
+        self.btn_install.setObjectName("accent")
+        self.btn_install.clicked.connect(self._install)
+        row.addWidget(self.btn_install, 0, Qt.AlignmentFlag.AlignTop)
+        lay.addLayout(row)
+
+        lay.addSpacing(6)
+        lay.addWidget(section("AI models"))
+        self.models = QtWidgets.QTreeWidget()
+        self.models.setHeaderLabels(["MODEL FILE", "USED FOR", "STATUS", "SIZE"])
+        self.models.setRootIsDecorated(False)
+        self.models.setUniformRowHeights(True)
+        self.models.setColumnWidth(0, 190)
+        self.models.setColumnWidth(1, 170)
+        self.models.setColumnWidth(2, 110)
+        self.models.setFixedHeight(118)
+        lay.addWidget(self.models)
+        mrow = QtWidgets.QHBoxLayout()
+        self.btn_dl = tip(QtWidgets.QPushButton("Download missing"), "Download missing models",
+                          "Gets the 2 extra models for 'High quality' now instead of at the first export.")
+        self.btn_repair = tip(QtWidgets.QPushButton("Repair"), "Repair",
+                              "Downloads model files again whose size doesn't match the official release.")
+        self.btn_page = tip(QtWidgets.QPushButton("Release page"), "Release page",
+                            "Opens the GitHub page of the separation models.")
+        for b in (self.btn_dl, self.btn_repair, self.btn_page):
+            b.setObjectName("chip")
+            mrow.addWidget(b)
+        self.btn_dl.clicked.connect(lambda: self._download("missing"))
+        self.btn_repair.clicked.connect(lambda: self._download("damaged"))
+        self.btn_page.clicked.connect(self._open_release)
+        mrow.addStretch(1)
+        lay.addLayout(mrow)
+        self.lbl_models = label("", "hint")
+        self.lbl_models.setWordWrap(True)
+        lay.addWidget(self.lbl_models)
+        self.pb = QtWidgets.QProgressBar()
+        self.pb.setRange(0, 1000)
+        self.pb.setTextVisible(False)
+        self.pb.hide()
+        lay.addWidget(self.pb)
+        lay.addStretch(1)
+        self.show_models(model_state())
+        self._sync_install()
+        return w
+
+    def _open_release(self):
+        rel = (self.main.update_result or {}).get("release") or {}
+        QtGui.QDesktopServices.openUrl(QtCore.QUrl(rel.get("url") or MODEL_PAGE))
+
+    def _check(self):
+        if any(isinstance(t, UpdateCheckThread) for t in self._threads):
+            return
+        self.btn_check.setEnabled(False)
+        self.lbl_checked.setText("checking …")
+        th = UpdateCheckThread(self)
+        th.result.connect(self._on_result)
+        th.finished.connect(lambda th=th: self._threads.remove(th) if th in self._threads else None)
+        self._threads.append(th)
+        th.start()
+
+    def _on_result(self, res):
+        self.btn_check.setEnabled(True)
+        self.main.set_update_result(res)
+        self.show_result(res)
+
+    def show_result(self, res):
+        self.comp.blockSignals(True)
+        self.comp.clear()
+        for p in res.get("packages", []):
+            it = QtWidgets.QTreeWidgetItem([p["name"], p["installed"] or "not installed", p["latest"] or "–",
+                                            "update" if p["update"] else (p["note"] or "up to date")])
+            it.setData(0, Qt.ItemDataRole.UserRole, p["name"])
+            if p["update"]:
+                it.setFlags(it.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+                it.setCheckState(0, Qt.CheckState.Checked)
+                it.setForeground(3, QtGui.QBrush(QtGui.QColor(self.main.c["accent_text"])))
+                if p["name"] == "torch":
+                    it.setToolTip(0, tip_html("PyTorch", "Large download (2–3 GB for the GPU build)."))
+            else:
+                it.setForeground(3, QtGui.QBrush(QtGui.QColor(self.main.c["muted"])))
+            self.comp.addTopLevelItem(it)
+        ff = res.get("ffmpeg")
+        it = QtWidgets.QTreeWidgetItem(["FFmpeg", ff or "not found", "via winget", "check & update"])
+        it.setData(0, Qt.ItemDataRole.UserRole, "ffmpeg")
+        it.setFlags(it.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+        it.setCheckState(0, Qt.CheckState.Unchecked)
+        it.setForeground(3, QtGui.QBrush(QtGui.QColor(self.main.c["muted"])))
+        it.setToolTip(0, tip_html("FFmpeg", "Tick to let winget look for a newer FFmpeg and install it."))
+        self.comp.addTopLevelItem(it)
+        self.comp.blockSignals(False)
+        when = time.strftime("%d.%m. %H:%M", time.localtime(res.get("time", time.time())))
+        self.lbl_checked.setText(f"checked {when}")
+        n = sum(1 for p in res.get("packages", []) if p["update"])
+        errs = res.get("errors") or []
+        if n:
+            self.lbl_upd.setText(f"{n} update{'s' if n != 1 else ''} available.")
+            set_state(self.lbl_upd, "ok")
+        elif errs and not any(p.get("latest") for p in res.get("packages", [])):
+            self.lbl_upd.setText("Could not check – no internet connection?")
+            set_state(self.lbl_upd, "warn")
+        else:
+            self.lbl_upd.setText("Everything is up to date.")
+            set_state(self.lbl_upd, "")
+        self.show_models(res.get("models") or model_state(), res.get("release"))
+        self._sync_install()
+
+    def show_models(self, state, release=None):
+        self.models.clear()
+        self._model_state = state
+        for name, st, size, use in state:
+            it = QtWidgets.QTreeWidgetItem([name, use, {"ok": "installed", "missing": "not downloaded",
+                                                        "damaged": "damaged"}[st], fmt_size(size) if size else "–"])
+            col = {"ok": self.main.c["accent_text"], "missing": self.main.c["muted"], "damaged": self.main.c["err"]}[st]
+            it.setForeground(2, QtGui.QBrush(QtGui.QColor(col)))
+            self.models.addTopLevelItem(it)
+        missing = [n for n, st, _, _ in state if st == "missing"]
+        damaged = [n for n, st, _, _ in state if st == "damaged"]
+        self.btn_dl.setEnabled(bool(missing))
+        self.btn_repair.setEnabled(bool(damaged))
+        msg = []
+        if release and release.get("tag") and release["tag"] != MODEL_TAG:
+            msg.append(f"A new model release is out: {release['tag']} ({release.get('date', '')}). "
+                       "It needs a new RawPrep version to be used – see the release page.")
+        if damaged:
+            msg.append(f"{len(damaged)} model file(s) look damaged – click Repair.")
+        if not msg:
+            msg.append(f"Models: CDX23 {MODEL_TAG}" + (" – latest release." if release and release.get("tag") == MODEL_TAG
+                                                       else "."))
+        self.lbl_models.setText(" ".join(msg))
+        set_state(self.lbl_models, "warn" if damaged or (release and release.get("tag") not in (None, "", MODEL_TAG))
+                  else "")
+
+    def _sync_install(self, *_):
+        sel = self._selected_components()
+        self.btn_install.setEnabled(bool(sel) and self.main.worker is None)
+
+    def _selected_components(self):
+        out = []
+        for i in range(self.comp.topLevelItemCount()):
+            it = self.comp.topLevelItem(i)
+            if it.flags() & Qt.ItemFlag.ItemIsUserCheckable and it.checkState(0) == Qt.CheckState.Checked:
+                out.append(it.data(0, Qt.ItemDataRole.UserRole))
+        return out
+
+    def _install(self):
+        sel = self._selected_components()
+        if not sel:
+            return
+        if self.main.worker is not None:
+            QtWidgets.QMessageBox.information(self, APP_NAME, "Please wait until the export is finished.")
+            return
+        names = ", ".join("FFmpeg" if s == "ffmpeg" else s for s in sel)
+        r = QtWidgets.QMessageBox.question(
+            self, APP_NAME, f"Install updates for: {names}?\n\nRawPrep closes now, a window shows the "
+                            "installation, and RawPrep starts again when it's done.")
+        if r != QtWidgets.QMessageBox.StandardButton.Yes:
+            return
+        if self.main.run_updater([s for s in sel if s != "ffmpeg"], "torch" in sel, "ffmpeg" in sel):
+            self.accept()
+
+    def _download(self, which):
+        names = [n for n, st, _, _ in self._model_state if st == which]
+        if not names or any(isinstance(t, ModelDownloadThread) for t in self._threads):
+            return
+        if which == "damaged":
+            self.main.separator.unload()
+            for n in names:
+                (MODEL_DIR / n).unlink(missing_ok=True)
+        th = ModelDownloadThread(names, self)
+        th.progress.connect(lambda text, f: (self.lbl_models.setText(text), self.pb.setValue(int(f * 1000))))
+        th.finished_ok.connect(self._downloaded)
+        th.finished.connect(lambda th=th: self._threads.remove(th) if th in self._threads else None)
+        self._threads.append(th)
+        self.pb.show()
+        self.pb.setValue(0)
+        self.btn_dl.setEnabled(False)
+        self.btn_repair.setEnabled(False)
+        th.start()
+
+    def _downloaded(self, ok, msg):
+        self.pb.hide()
+        rel = (self.main.update_result or {}).get("release")
+        sizes = rel.get("assets") if rel and rel.get("tag") == MODEL_TAG else None
+        self.show_models(model_state(sizes), rel)
+        self.lbl_models.setText(msg)
+        set_state(self.lbl_models, "ok" if ok else "error")
+
+    def done(self, r):
+        for th in list(self._threads):
+            if isinstance(th, ModelDownloadThread) and th.isRunning():
+                th.cancel_event.set()
+            th.wait(5000)
+        super().done(r)
+
+    def showEvent(self, e):
+        super().showEvent(e)
+        set_dark_titlebar(self, self.main.c["dark"])
+
+
