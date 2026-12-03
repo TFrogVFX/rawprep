@@ -209,9 +209,9 @@ def join_filters(*parts):
 _PROGRESS_KEY = re.compile(r"^[a-z_0-9]+=")
 
 
-def run_ffmpeg(args, duration, on_progress=None, cancel_event=None):
-    """Runs ffmpeg, reports progress 0..1, stops when cancel_event is set."""
-    cmd = [FFMPEG, "-hide_banner", "-nostdin", "-v", "error", "-nostats",
+def run_ffmpeg(args, duration, on_progress=None, cancel_event=None, loglevel="error", on_line=None):
+    """Runs ffmpeg, reports progress 0..1, stops when cancel_event is set. on_line gets the other output lines."""
+    cmd = [FFMPEG, "-hide_banner", "-nostdin", "-v", loglevel, "-nostats",
            "-progress", "pipe:1", "-y"] + [str(a) for a in args]
     proc = subprocess.Popen(
         cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
@@ -235,7 +235,11 @@ def run_ffmpeg(args, duration, on_progress=None, cancel_event=None):
             elif _PROGRESS_KEY.match(line):
                 continue
             else:
+                if on_line is not None:
+                    on_line(line)
                 errors.append(line)
+                if len(errors) > 400:
+                    del errors[:200]
         proc.wait()
     finally:
         if proc.poll() is None:
@@ -264,14 +268,14 @@ def episode_tokens(base):
     return "", ""
 
 
-def make_out_name(pattern, stem, idx, stems_tag, ch="all"):
+def make_out_name(pattern, stem, idx, stems_tag, ch="all", ext="mov"):
     ep, se = episode_tokens(stem)
     try:
         name = pattern.format_map(_SafeDict(
             name=stem, ep=ep, se=se, stems=stems_tag, idx=f"{idx:02d}", ch=ch))
     except (ValueError, IndexError):
         name = stem
-    return safe_filename(name, stem) + ".mov"
+    return safe_filename(name, stem) + "." + ext
 
 
 # ----------------------------------------------------------------------------

@@ -72,6 +72,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.accent = self.settings.value("accent", DEFAULT_ACCENT) or DEFAULT_ACCENT
         self.c = theme_colors(self.theme, self.accent, self.custom)
         self.app_update = None          # info of a newer app version on GitHub
+        self.fmt = dict(DEFAULT_FORMAT)  # output format (Format card / Advanced tab)
         self._app_threads = []
 
         self._poster_timer = QtCore.QTimer(self)
@@ -414,29 +415,25 @@ class MainWindow(QtWidgets.QMainWindow):
         opts.addWidget(p)
 
         p, lay = card()
-        lay.addWidget(section("Format"))
-        grid = QtWidgets.QGridLayout()
-        grid.setHorizontalSpacing(10)
-        grid.setVerticalSpacing(8)
-        self.cmb_video = tip(QtWidgets.QComboBox(), "video")
-        for key, text in VIDEO_MODES:
-            self.cmb_video.addItem(text, key)
-        self.cmb_sr = tip(QtWidgets.QComboBox(), "sr")
-        self.cmb_sr.addItem("48 kHz", 48000)
-        self.cmb_sr.addItem("44.1 kHz", 44100)
-        self.cmb_ch = tip(QtWidgets.QComboBox(), "ch")
-        self.cmb_ch.addItem("Stereo", 2)
-        self.cmb_ch.addItem("Mono", 1)
-        self.cmb_ch.addItem("Original", 0)
-        grid.addWidget(label("Video", "field"), 0, 0)
-        grid.addWidget(self.cmb_video, 0, 1)
-        grid.addWidget(label("Audio", "field"), 1, 0)
-        ab = QtWidgets.QHBoxLayout()
-        ab.addWidget(self.cmb_sr)
-        ab.addWidget(self.cmb_ch)
-        grid.addLayout(ab, 1, 1)
-        grid.setColumnStretch(1, 1)
-        lay.addLayout(grid)
+        fh = QtWidgets.QHBoxLayout()
+        fh.addWidget(section("Format"))
+        fh.addStretch(1)
+        self.btn_adv_link = tip(QtWidgets.QPushButton("Advanced  ›"), "Advanced",
+                                "All video and audio settings: container, codec, quality, size, frame rate, "
+                                "keyframes, audio codec, loudness, chapters …")
+        self.btn_adv_link.setObjectName("link")
+        self.btn_adv_link.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_adv_link.clicked.connect(lambda: self.seg_side.set_value("adv", animate=True, emit=True))
+        fh.addWidget(self.btn_adv_link)
+        lay.addLayout(fh)
+        self.cmb_preset = tip(QtWidgets.QComboBox(), "preset")
+        for key, text, _ in FORMAT_PRESETS:
+            self.cmb_preset.addItem(text, key)
+        self.cmb_preset.addItem("Custom (Advanced tab)", CUSTOM_PRESET)
+        lay.addWidget(self.cmb_preset)
+        self.lbl_fmt = label("", "hint")
+        self.lbl_fmt.setWordWrap(True)
+        lay.addWidget(self.lbl_fmt)
         opts.addWidget(p)
 
         p, lay = card()
@@ -459,22 +456,39 @@ class MainWindow(QtWidgets.QMainWindow):
         self.lbl_preview = label("", "hint")
         self.lbl_preview.setWordWrap(True)
         lay.addWidget(self.lbl_preview)
-        self.cb_skip = tip(QtWidgets.QCheckBox("Skip existing MOVs"), "skip")
+        self.cb_skip = tip(QtWidgets.QCheckBox("Skip files that already exist"), "skip")
         self.cb_keep = tip(QtWidgets.QCheckBox("Keep stems as WAV (_stems)"), "keep")
         lay.addWidget(self.cb_skip)
         lay.addWidget(self.cb_keep)
         opts.addWidget(p)
         opts.addStretch(1)
 
-        scroll = QtWidgets.QScrollArea()
-        scroll.setObjectName("side")
-        scroll.setWidgetResizable(True)
-        scroll.setWidget(opts_widget)
-        scroll.setFixedWidth(384)
-        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        def side_scroll(w):
+            sc = QtWidgets.QScrollArea()
+            sc.setObjectName("side")
+            sc.setWidgetResizable(True)
+            sc.setWidget(w)
+            sc.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+            return sc
+
+        self.side_stack = QtWidgets.QStackedWidget()
+        self.side_stack.addWidget(side_scroll(opts_widget))
+        self.adv_widget = self._build_advanced()
+        self.side_stack.addWidget(side_scroll(self.adv_widget))
+        self.seg_side = Segmented([("basic", "Basic"), ("adv", "Advanced")])
+        self.seg_side.set_tips({"basic": ("Basic", "Audio, format preset and output folder."),
+                                "adv": ("Advanced", "Every video and audio setting of the export.")})
+        self.seg_side.changed.connect(lambda k: self.side_stack.setCurrentIndex(1 if k == "adv" else 0))
+        side_w = QtWidgets.QWidget()
+        side_w.setFixedWidth(384)
+        sv = QtWidgets.QVBoxLayout(side_w)
+        sv.setContentsMargins(0, 0, 0, 0)
+        sv.setSpacing(10)
+        sv.addWidget(self.seg_side)
+        sv.addWidget(self.side_stack, 1)
         right = QtWidgets.QVBoxLayout()
         right.setSpacing(10)
-        right.addWidget(scroll, 1)
+        right.addWidget(side_w, 1)
         self.btn_cancel = tip(QtWidgets.QPushButton("Cancel"), "cancel")
         self.btn_cancel.setObjectName("secondary")
         self.btn_cancel.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -543,6 +557,228 @@ class MainWindow(QtWidgets.QMainWindow):
         self.ed_pattern.textChanged.connect(self._refresh_names)
         self.ed_out.textChanged.connect(self._update_buttons)
         self.cmb_lang.currentTextChanged.connect(self._apply_lang_pref)
+        self.cmb_preset.currentIndexChanged.connect(self._preset_changed)
+
+    # ------------------------------------------------------------------ advanced tab
+    def _build_advanced(self):
+        w = QtWidgets.QWidget()
+        v = QtWidgets.QVBoxLayout(w)
+        v.setContentsMargins(0, 0, 6, 0)
+        v.setSpacing(12)
+
+        def combo(items, key):
+            c = tip(QtWidgets.QComboBox(), key)
+            for data, text in items:
+                c.addItem(text, data)
+            c.currentIndexChanged.connect(self._fmt_changed)
+            return c
+
+        def grid_card(title):
+            p, lay = card()
+            lay.addWidget(section(title))
+            g = QtWidgets.QGridLayout()
+            g.setHorizontalSpacing(10)
+            g.setVerticalSpacing(8)
+            g.setColumnStretch(1, 1)
+            lay.addLayout(g)
+            v.addWidget(p)
+            return lay, g
+
+        def row(g, text, widget):
+            r = g.rowCount()
+            lb = label(text, "field")
+            lb.setMinimumWidth(84)
+            g.addWidget(lb, r, 0)
+            g.addWidget(widget, r, 1)
+            return lb
+
+        # video
+        lay, g = grid_card("Video")
+        self.cmb_container = combo(CONTAINERS, "container")
+        self.cmb_vcodec = combo(VCODECS, "vcodec")
+        self.cmb_encoder = combo([("cpu", "CPU (x264 / x265)"), ("nvenc", "NVIDIA GPU (NVENC)")], "encoder")
+        row(g, "Container", self.cmb_container)
+        row(g, "Codec", self.cmb_vcodec)
+        self.lbl_encoder = row(g, "Encoder", self.cmb_encoder)
+        qw = QtWidgets.QWidget()
+        qh = QtWidgets.QHBoxLayout(qw)
+        qh.setContentsMargins(0, 0, 0, 0)
+        qh.setSpacing(6)
+        self.cmb_qmode = combo([("crf", "Quality"), ("bitrate", "Bitrate")], "qmode")
+        self.sp_crf = tip(QtWidgets.QSpinBox(), "crf")
+        self.sp_crf.setRange(0, 51)
+        self.sp_br = tip(QtWidgets.QDoubleSpinBox(), "bitrate")
+        self.sp_br.setRange(0.5, 400)
+        self.sp_br.setDecimals(1)
+        self.sp_br.setSuffix(" Mbit/s")
+        for sp in (self.sp_crf, self.sp_br):
+            sp.setButtonSymbols(QtWidgets.QAbstractSpinBox.ButtonSymbols.NoButtons)
+            sp.setKeyboardTracking(False)
+            sp.valueChanged.connect(self._fmt_changed)
+        qh.addWidget(self.cmb_qmode)
+        qh.addWidget(self.sp_crf, 1)
+        qh.addWidget(self.sp_br, 1)
+        self.lbl_quality = row(g, "Quality", qw)
+        self.qw = qw
+        self.cmb_speed = combo(SPEEDS, "speed")
+        self.lbl_speed = row(g, "Speed", self.cmb_speed)
+        self.cmb_depth = combo([(8, "8-bit"), (10, "10-bit")], "depth")
+        self.lbl_depth = row(g, "Bit depth", self.cmb_depth)
+        self.cmb_height = combo(HEIGHTS, "height")
+        self.lbl_height = row(g, "Size", self.cmb_height)
+        self.cmb_fps = combo(FPS_LIST, "fps")
+        self.lbl_fps = row(g, "Frame rate", self.cmb_fps)
+        self.cmb_keyframes = combo(KEYFRAMES, "keyframes")
+        self.lbl_keyframes = row(g, "Keyframes", self.cmb_keyframes)
+        self.cb_deint = tip(QtWidgets.QCheckBox("Deinterlace interlaced sources"), "deint")
+        self.cb_deint.toggled.connect(self._fmt_changed)
+        lay.addWidget(self.cb_deint)
+        self.lbl_vnote = label("", "hint")
+        self.lbl_vnote.setWordWrap(True)
+        lay.addWidget(self.lbl_vnote)
+
+        # audio
+        lay, g = grid_card("Audio")
+        self.cmb_acodec = combo(ACODECS, "acodec")
+        row(g, "Codec", self.cmb_acodec)
+        self.cmb_abitrate = combo([(b, f"{b} kbps") for b in ABITRATES], "abitrate")
+        self.lbl_abitrate = row(g, "Bitrate", self.cmb_abitrate)
+        self.cmb_sr = combo([(48000, "48 kHz"), (44100, "44.1 kHz"), (0, "Original")], "sr")
+        row(g, "Sample rate", self.cmb_sr)
+        self.cmb_ch = combo([(2, "Stereo"), (1, "Mono"), (0, "Original")], "ch")
+        row(g, "Channels", self.cmb_ch)
+        self.cmb_loud = combo(LOUDNESS, "loudness")
+        row(g, "Loudness", self.cmb_loud)
+
+        # extras
+        p, lay = card()
+        lay.addWidget(section("Extras"))
+        self.cb_chapters = tip(QtWidgets.QCheckBox("Keep chapters"), "chapters")
+        self.cb_subs = tip(QtWidgets.QCheckBox("Keep subtitles (MKV)"), "subs")
+        self.cb_wav = tip(QtWidgets.QCheckBox("Also save the audio as WAV"), "wav")
+        for cb in (self.cb_chapters, self.cb_subs, self.cb_wav):
+            cb.toggled.connect(self._fmt_changed)
+            lay.addWidget(cb)
+        rr = QtWidgets.QHBoxLayout()
+        b = tip(QtWidgets.QPushButton("Back to “Editing” default"), "Reset",
+                "MOV, picture copied 1:1, PCM audio, 48 kHz stereo.")
+        b.setObjectName("link")
+        b.setCursor(Qt.CursorShape.PointingHandCursor)
+        b.clicked.connect(lambda: self._set_format(preset_format("edit")))
+        rr.addWidget(b)
+        rr.addStretch(1)
+        lay.addLayout(rr)
+        v.addWidget(p)
+        v.addStretch(1)
+        self._fmt_busy = False
+        return w
+
+    def _set_format(self, f, save=True):
+        """Puts a format into the Advanced widgets + the preset box."""
+        f = normalize_format(f)
+        self.fmt = f
+        self._fmt_busy = True
+        try:
+            for c, val in ((self.cmb_container, f["container"]), (self.cmb_vcodec, f["vcodec"]),
+                           (self.cmb_encoder, f["encoder"]), (self.cmb_qmode, f["qmode"]),
+                           (self.cmb_speed, f["speed"]), (self.cmb_depth, f["depth"]),
+                           (self.cmb_height, f["height"]), (self.cmb_fps, f["fps"]),
+                           (self.cmb_keyframes, f["keyframes"]), (self.cmb_acodec, f["acodec"]),
+                           (self.cmb_abitrate, f["abitrate"]), (self.cmb_sr, f["samplerate"]),
+                           (self.cmb_ch, f["channels"]), (self.cmb_loud, f["loudness"])):
+                self._set_combo_data(c, val)
+            self.sp_crf.setValue(f["crf"])
+            self.sp_br.setValue(f["bitrate"])
+            self.cb_deint.setChecked(f["deint"] == "auto")
+            self.cb_chapters.setChecked(f["chapters"])
+            self.cb_subs.setChecked(f["subs"])
+            self.cb_wav.setChecked(f["wav"])
+            self._set_combo_data(self.cmb_preset, match_preset(f))
+        finally:
+            self._fmt_busy = False
+        self._fmt_ui()
+        self.lbl_fmt.setText(PRESET_HELP.get(match_preset(f), "") + "<br><span style='color:"
+                             f"{self.c['text']}'>{_esc(format_summary(f))}</span>")
+        if save:
+            self.settings.setValue("format", json.dumps(f))
+        self._refresh_names()
+
+    def _fmt_from_widgets(self):
+        d = lambda c: c.currentData()   # noqa: E731
+        return {"container": d(self.cmb_container), "vcodec": d(self.cmb_vcodec), "encoder": d(self.cmb_encoder),
+                "qmode": d(self.cmb_qmode), "crf": self.sp_crf.value(), "bitrate": self.sp_br.value(),
+                "speed": d(self.cmb_speed), "depth": d(self.cmb_depth), "height": d(self.cmb_height),
+                "fps": d(self.cmb_fps), "keyframes": d(self.cmb_keyframes),
+                "deint": "auto" if self.cb_deint.isChecked() else "off", "acodec": d(self.cmb_acodec),
+                "abitrate": d(self.cmb_abitrate), "samplerate": d(self.cmb_sr), "channels": d(self.cmb_ch),
+                "loudness": d(self.cmb_loud), "chapters": self.cb_chapters.isChecked(),
+                "subs": self.cb_subs.isChecked(), "wav": self.cb_wav.isChecked()}
+
+    def _fmt_changed(self, *_):
+        if getattr(self, "_fmt_busy", True):
+            return
+        self._set_format(self._fmt_from_widgets())
+
+    def _preset_changed(self, _i=None):
+        if getattr(self, "_fmt_busy", True):
+            return
+        key = self.cmb_preset.currentData()
+        if key == CUSTOM_PRESET:
+            self.seg_side.set_value("adv", animate=True, emit=True)
+            self._set_combo_data(self.cmb_preset, match_preset(self.fmt))
+            return
+        self._set_format(preset_format(key))
+
+    def _fmt_ui(self):
+        """Enables what fits the container / codec, shows what matters."""
+        f = self.fmt
+        cont = f["container"]
+        for c, allowed in ((self.cmb_vcodec, CONTAINER_V[cont]), (self.cmb_acodec, CONTAINER_A[cont])):
+            m = c.model()
+            for i in range(c.count()):
+                it = m.item(i)
+                if it is not None:
+                    it.setEnabled(c.itemData(i) in allowed)
+        nv_ok = bool(FFMPEG) and (has_encoder("h264_nvenc") or has_encoder("hevc_nvenc"))
+        m = self.cmb_encoder.model()
+        if m.item(1) is not None:
+            m.item(1).setEnabled(nv_ok)
+        x26x = f["vcodec"] in ("h264", "hevc")
+        enc = is_reencode(f)
+        for lb, wd in ((self.lbl_encoder, self.cmb_encoder), (self.lbl_quality, self.qw),
+                       (self.lbl_speed, self.cmb_speed), (self.lbl_depth, self.cmb_depth),
+                       (self.lbl_keyframes, self.cmb_keyframes)):
+            lb.setVisible(x26x)
+            wd.setVisible(x26x)
+        for lb, wd in ((self.lbl_height, self.cmb_height), (self.lbl_fps, self.cmb_fps)):
+            lb.setEnabled(enc)
+            wd.setEnabled(enc)
+        self.cb_deint.setEnabled(enc)
+        self.sp_crf.setVisible(f["qmode"] == "crf")
+        self.sp_br.setVisible(f["qmode"] != "crf")
+        m = self.cmb_depth.model()
+        if m.item(1) is not None:
+            m.item(1).setEnabled(not (f["vcodec"] == "h264" and f["encoder"] == "nvenc"))
+        aq = f["acodec"] in ("aac", "opus")
+        self.lbl_abitrate.setVisible(aq)
+        self.cmb_abitrate.setVisible(aq)
+        self.cb_subs.setEnabled(cont == "mkv")
+        notes = []
+        if f["vcodec"] == "copy":
+            notes.append("Copy keeps the picture exactly as it is – size, frame rate and keyframes can't change. "
+                         + ("Sources that can't go into this container are re-encoded." if cont != "mkv" else ""))
+        if f["vcodec"].startswith(("prores", "dnxhr")):
+            notes.append("Every frame is a keyframe – best for editing, big files. AMVerge: use its AI scene "
+                         "detection with these files, not keyframe detection.")
+        if x26x and f["qmode"] == "crf":
+            notes.append(f"Quality {f['crf']}: lower = better and bigger (16–18 ≈ visually lossless, 20–23 small).")
+        if f["keyframes"] == "scene" and x26x:
+            notes.append("A keyframe at every scene cut (at most 10 s apart) – AMVerge's keyframe detection then "
+                         "cuts exactly at the scenes.")
+        if f["acodec"] == "pcm24" and cont == "mov":
+            notes.append("24-bit PCM in MOV: some Premiere versions refuse it – 16-bit is the safe choice.")
+        self.lbl_vnote.setText("  ".join(notes))
+        self.lbl_vnote.setVisible(bool(notes))
 
     # ------------------------------------------------------------------ theme / settings
     def apply_theme(self, theme, accent, save=True, custom=None):
@@ -571,6 +807,8 @@ class MainWindow(QtWidgets.QMainWindow):
             if st:
                 self._set_status(it, it.text(self.C_STATUS), st)
         self._refresh_names()
+        if hasattr(self, "lbl_fmt"):
+            self._set_format(self.fmt, save=False)
         self.tree.viewport().update()
         if save:
             self.settings.setValue("theme", theme)
@@ -602,9 +840,21 @@ class MainWindow(QtWidgets.QMainWindow):
         self.seg_tracks.set_value("sep" if s.value("separate", "false") == "true" else "mix")
         self.cb_hq.setChecked(s.value("hq", "false") == "true")
         self.cmb_lang.setCurrentText(s.value("lang", "jpn"))
-        self._set_combo_data(self.cmb_video, s.value("video", "copy"))
-        self._set_combo_data(self.cmb_sr, int(s.value("samplerate", 48000)))
-        self._set_combo_data(self.cmb_ch, int(s.value("channels", 2)))
+        fmt = None
+        try:
+            fmt = json.loads(s.value("format", "") or "null")
+        except (TypeError, ValueError):
+            fmt = None
+        if not isinstance(fmt, dict):     # MOV Maker: video mode + sample rate + channels
+            old_v = s.value("video", "copy")
+            fmt = dict(DEFAULT_FORMAT, vcodec=old_v if old_v in dict(VCODECS) else "copy")
+            try:
+                fmt["samplerate"] = int(s.value("samplerate", 48000))
+                fmt["channels"] = int(s.value("channels", 2))
+            except (TypeError, ValueError):
+                pass
+        self._set_format(fmt, save=False)
+        self.seg_side.set_value("adv" if s.value("side_tab", "basic") == "adv" else "basic", emit=True)
         self.ed_out.setText(s.value("out_dir", ""))
         self.ed_pattern.setText(s.value("pattern", "{name}_{stems}"))
         self.cb_skip.setChecked(s.value("skip", "true") == "true")
@@ -622,9 +872,8 @@ class MainWindow(QtWidgets.QMainWindow):
         s.setValue("separate", "true" if self._sep() else "false")
         s.setValue("hq", "true" if self.cb_hq.isChecked() else "false")
         s.setValue("lang", self.cmb_lang.currentText().strip())
-        s.setValue("video", self.cmb_video.currentData())
-        s.setValue("samplerate", self.cmb_sr.currentData())
-        s.setValue("channels", self.cmb_ch.currentData())
+        s.setValue("format", json.dumps(self.fmt))
+        s.setValue("side_tab", self.seg_side.value())
         s.setValue("out_dir", self.ed_out.text().strip())
         s.setValue("pattern", self.ed_pattern.text())
         s.setValue("skip", "true" if self.cb_skip.isChecked() else "false")
@@ -851,9 +1100,7 @@ class MainWindow(QtWidgets.QMainWindow):
             "stems": self._selected_stems(),
             "separate_tracks": self._sep(),
             "hq": self.cb_hq.isChecked(),
-            "video": self.cmb_video.currentData(),
-            "samplerate": int(self.cmb_sr.currentData()),
-            "channels": int(self.cmb_ch.currentData()),
+            "fmt": dict(self.fmt),
             "out_dir": self.ed_out.text().strip(),
             "skip_existing": self.cb_skip.isChecked(),
             "keep_stems": self.cb_keep.isChecked(),
@@ -1130,11 +1377,12 @@ class MainWindow(QtWidgets.QMainWindow):
         if col != self.C_OUT or self._names_busy:
             return
         text = it.text(self.C_OUT).strip()
-        if text.lower().endswith(".mov"):
+        if re.search(r"\.(mov|mp4|mkv)$", text, re.I):
             text = text[:-4]
         auto = it.data(self.C_OUT, Qt.ItemDataRole.ToolTipRole)
-        it.setData(self.C_OUT, Qt.ItemDataRole.UserRole, safe_filename(text) + ".mov" if text and
-                   (safe_filename(text) + ".mov") != auto else None)
+        ext = "." + self.fmt["container"]
+        it.setData(self.C_OUT, Qt.ItemDataRole.UserRole, safe_filename(text) if text and
+                   (safe_filename(text) + ext) != auto else None)
         self._refresh_names()
 
     def _refresh_names(self, *_):
@@ -1152,9 +1400,12 @@ class MainWindow(QtWidgets.QMainWindow):
             if chips is not None and chips.buttons and not chips.all_selected():
                 ch = ch_tag(chips.names, chips.selected())
                 row_tag = f"{tag}_{ch}"
-            auto = make_out_name(pattern, src["stem"] if src else "output", i + 1, row_tag, ch)
+            ext = self.fmt["container"]
+            auto = make_out_name(pattern, src["stem"] if src else "output", i + 1, row_tag, ch, ext)
             custom = it.data(self.C_OUT, Qt.ItemDataRole.UserRole)
-            name = custom or auto
+            if custom and re.search(r"\.(mov|mp4|mkv)$", custom, re.I):    # renamed in an older version
+                custom = custom[:-4]
+            name = f"{custom}.{ext}" if custom else auto
             it.setText(self.C_OUT, name)
             it.setData(self.C_OUT, Qt.ItemDataRole.ToolTipRole, auto)
             f = it.font(self.C_OUT)
@@ -1169,7 +1420,7 @@ class MainWindow(QtWidgets.QMainWindow):
         if first:
             self.lbl_preview.setText(f"First file: <span style='color:{acc}'>{_esc(first)}</span>")
         else:
-            example = make_out_name(pattern, "Show.S01E01.1080p", 1, tag)
+            example = make_out_name(pattern, "Show.S01E01.1080p", 1, tag, ext=self.fmt["container"])
             self.lbl_preview.setText(f"Example: <span style='color:{acc}'>{_esc(example)}</span>")
 
     def _update_buttons(self, *_):
@@ -1183,8 +1434,8 @@ class MainWindow(QtWidgets.QMainWindow):
         self.lbl_count.setVisible(bool(n))
         ai = self.cb_ai.isChecked()
         for w in (self.btn_add_files, self.btn_add_folder, self.btn_add_bd, self.btn_clear, self.ed_out,
-                  self.btn_out, self.ed_pattern, self.cmb_lang, self.cmb_video, self.cmb_sr,
-                  self.cmb_ch, self.cb_skip, self.cb_ai):
+                  self.btn_out, self.ed_pattern, self.cmb_lang, self.cmb_preset, self.adv_widget,
+                  self.cb_skip, self.cb_ai):
             w.setEnabled(not running)
         for w in (self.seg_tracks, self.cb_keep, *self.cb_stems.values(), *self.stem_chip_btns):
             w.setEnabled(not running and ai)
@@ -1273,7 +1524,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.pb_file.setValue(0)
         self.pb_total.setValue(0)
         self.log("─" * 60)
-        self.log(f"Start · {len(jobs)} file(s) · {self._stems_tag()} · {self.cmb_video.currentText()} → {opts['out_dir']}")
+        self.log(f"Start · {len(jobs)} file(s) · {self._stems_tag()} · {format_summary(self.fmt)} → {opts['out_dir']}")
         self._t_start = time.monotonic()
         self.worker = Worker(jobs, opts, self.separator, self)
         self.worker.sig_log.connect(self.log)

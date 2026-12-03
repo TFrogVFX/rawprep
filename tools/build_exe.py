@@ -69,7 +69,7 @@ def pictures(out):
     f.setBold(False)
     p.setFont(f)
     p.setPen(QtGui.QColor("#8b8f99"))
-    p.drawText(QtCore.QRectF(0, 210, 164, 20), QtCore.Qt.AlignmentFlag.AlignCenter, "raws → edit-ready MOVs")
+    p.drawText(QtCore.QRectF(0, 210, 164, 20), QtCore.Qt.AlignmentFlag.AlignCenter, "raws → edit-ready videos")
     f.setPixelSize(9)
     f.setBold(True)
     f.setLetterSpacing(QtGui.QFont.SpacingType.AbsoluteSpacing, 2.0)

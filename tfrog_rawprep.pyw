@@ -63,8 +63,8 @@ except Exception:
 # ----------------------------------------------------------------------------
 
 APP_NAME = "RawPrep"
-APP_VERSION = "3.0.0"
-APP_TAGLINE = "Raws → edit-ready MOVs  ·  pick the audio you need, or split dialogue, effects and music with AI"
+APP_VERSION = "3.1.0"
+APP_TAGLINE = "Raws → edit-ready videos  ·  pick the audio you need, or split dialogue, effects and music with AI"
 ORG_NAME = "tfrog"
 SETTINGS_APP = "RawPrep"
 OLD_SETTINGS_APPS = ("MOVMaker", "StemMOV")   # settings of the old names are copied over once
@@ -174,9 +174,40 @@ HELP = {
     "video": ("Video", "Copy keeps the picture 1:1 – fast, no quality loss. ProRes is smoother to edit in "
                        "Premiere / After Effects but the files are much larger. Copy falls back to ProRes "
                        "automatically if the video can't go into a MOV (e.g. VC-1)."),
-    "sr": ("Sample rate", "48 kHz is the video standard."),
+    "sr": ("Sample rate", "48 kHz is the video standard. 'Original' keeps the rate of the source track."),
     "ch": ("Output channels", "Stereo or mono. 'Original' keeps e.g. 5.1 – only without AI and with all "
                               "channels selected, otherwise stereo."),
+    "preset": ("Format", "What the files are for: editing (MOV), small files (MP4) or AMVerge. "
+                         "Everything can be changed in the Advanced tab."),
+    "container": ("Container", "MOV: Premiere / After Effects / Resolve. MP4: plays everywhere, small. "
+                               "MKV: takes every codec, subtitles and chapters."),
+    "vcodec": ("Video codec", "Copy keeps the picture 1:1 (fast, no loss). H.264 / H.265 make small files. "
+                              "ProRes / DNxHR are smooth to edit but big."),
+    "encoder": ("Encoder", "CPU: best quality per MB. NVIDIA GPU (NVENC): much faster, a bit bigger files. "
+                           "If the GPU encoder fails, RawPrep switches to the CPU by itself."),
+    "qmode": ("Quality or bitrate", "Quality (CRF) keeps the picture quality the same and lets the size follow. "
+                                    "Bitrate fixes the size per second."),
+    "crf": ("Quality (CRF)", "Lower = better and bigger. 16–18 looks like the source, 20–23 is small, "
+                             "28+ visibly worse."),
+    "bitrate": ("Bitrate", "Mbit/s on average. 1080p: 8–15 good, 20+ very good."),
+    "speed": ("Encoder speed", "Slower = a bit smaller at the same quality. Medium is a good balance."),
+    "depth": ("Bit depth", "10-bit avoids banding in gradients (skies, dark scenes). H.264 10-bit isn't "
+                           "supported everywhere – fine with H.265."),
+    "height": ("Size", "Scales the picture to this height (width follows). Only when re-encoding."),
+    "fps": ("Frame rate", "Changes the frame rate (frames are dropped or repeated). Only when re-encoding."),
+    "keyframes": ("Keyframes", "At scene cuts: a keyframe at every cut – AMVerge's keyframe detection then splits "
+                               "the video exactly at the scenes. Every second: easy scrubbing. Every frame: "
+                               "like ProRes, big."),
+    "deint": ("Deinterlace", "Interlaced sources (some DVDs / TV Blu-rays) are turned into full frames when "
+                             "re-encoding."),
+    "acodec": ("Audio codec", "PCM: uncompressed, best for editing. AAC: small. FLAC / ALAC: lossless and smaller "
+                              "than PCM. Opus: very small (MKV / MP4)."),
+    "abitrate": ("Audio bitrate", "256–320 kbps sounds like the source."),
+    "loudness": ("Loudness", "Brings every file to the same loudness (EBU R128). −14 LUFS like YouTube / Spotify. "
+                             "Not used for separate stem tracks."),
+    "chapters": ("Chapters", "Copies the chapters of the source (Blu-ray / MKV) into the file."),
+    "subs": ("Subtitles", "Copies the subtitle tracks of the source – MKV only."),
+    "wav": ("Extra WAV", "Saves the audio a second time as WAV next to the video (one file per track)."),
     "out": ("Output folder", "Where the MOV files are saved."),
     "out_pick": ("Choose folder", "Pick the output folder."),
     "out_open": ("Open", "Opens the output folder in Explorer."),
@@ -184,9 +215,11 @@ HELP = {
                              "{ch} channels, e.g. C · {stems} e.g. dialog-effect, orig. "
                              "Single rows can be renamed by double-clicking the OUTPUT column."),
     "skip": ("Skip existing", "Files that already exist in the output folder are not created again."),
+    "repair": ("Repair", "Checks the app file, the Python packages, FFmpeg, the AI models and the settings, "
+                         "fixes what it can and cleans up leftovers. Your files and settings stay."),
     "keep": ("Keep stems", "Saves all three stems as WAV (_stems folder). Exporting another combination later "
                            "then skips the AI. Needs about 1.5 GB per 25 minutes."),
-    "start": ("Start", "Creates a MOV for every row in the list."),
+    "start": ("Start", "Creates a file for every row in the list."),
     "cancel": ("Cancel", "Stops after the current step. Finished files are kept."),
     "prev_src": ("Preview source", "Which row the preview uses (same as selecting it in the list)."),
     "prev_track": ("Audio track", "The audio track of this row."),
@@ -424,9 +457,9 @@ def join_filters(*parts):
 _PROGRESS_KEY = re.compile(r"^[a-z_0-9]+=")
 
 
-def run_ffmpeg(args, duration, on_progress=None, cancel_event=None):
-    """Runs ffmpeg, reports progress 0..1, stops when cancel_event is set."""
-    cmd = [FFMPEG, "-hide_banner", "-nostdin", "-v", "error", "-nostats",
+def run_ffmpeg(args, duration, on_progress=None, cancel_event=None, loglevel="error", on_line=None):
+    """Runs ffmpeg, reports progress 0..1, stops when cancel_event is set. on_line gets the other output lines."""
+    cmd = [FFMPEG, "-hide_banner", "-nostdin", "-v", loglevel, "-nostats",
            "-progress", "pipe:1", "-y"] + [str(a) for a in args]
     proc = subprocess.Popen(
         cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
@@ -450,7 +483,11 @@ def run_ffmpeg(args, duration, on_progress=None, cancel_event=None):
             elif _PROGRESS_KEY.match(line):
                 continue
             else:
+                if on_line is not None:
+                    on_line(line)
                 errors.append(line)
+                if len(errors) > 400:
+                    del errors[:200]
         proc.wait()
     finally:
         if proc.poll() is None:
@@ -479,14 +516,14 @@ def episode_tokens(base):
     return "", ""
 
 
-def make_out_name(pattern, stem, idx, stems_tag, ch="all"):
+def make_out_name(pattern, stem, idx, stems_tag, ch="all", ext="mov"):
     ep, se = episode_tokens(stem)
     try:
         name = pattern.format_map(_SafeDict(
             name=stem, ep=ep, se=se, stems=stems_tag, idx=f"{idx:02d}", ch=ch))
     except (ValueError, IndexError):
         name = stem
-    return safe_filename(name, stem) + ".mov"
+    return safe_filename(name, stem) + "." + ext
 
 
 # ----------------------------------------------------------------------------
@@ -1262,6 +1299,317 @@ def video_mode_for(mode, info):
 
 
 # ----------------------------------------------------------------------------
+# Output formats (container, video, audio) - Format card (presets) and the Advanced tab
+# ----------------------------------------------------------------------------
+
+CONTAINERS = [("mov", "MOV"), ("mp4", "MP4"), ("mkv", "MKV")]
+MUXER = {"mov": "mov", "mp4": "mp4", "mkv": "matroska"}
+VCODECS = [("copy", "Copy (no re-encode)"), ("h264", "H.264"), ("hevc", "H.265 (HEVC)"),
+           ("prores0", "ProRes 422 Proxy"), ("prores1", "ProRes 422 LT"), ("prores2", "ProRes 422"),
+           ("prores3", "ProRes 422 HQ"), ("dnxhr_lb", "DNxHR LB"), ("dnxhr_sq", "DNxHR SQ"),
+           ("dnxhr_hq", "DNxHR HQ"), ("dnxhr_hqx", "DNxHR HQX (10-bit)")]
+VCODEC_LABEL = dict(VCODECS)
+ACODECS = [("pcm16", "PCM 16-bit (WAV quality)"), ("pcm24", "PCM 24-bit"), ("aac", "AAC"), ("flac", "FLAC (lossless)"),
+           ("alac", "ALAC (Apple lossless)"), ("opus", "Opus")]
+ACODEC_SHORT = {"pcm16": "PCM 16-bit", "pcm24": "PCM 24-bit", "aac": "AAC", "flac": "FLAC", "alac": "ALAC",
+                "opus": "Opus"}
+_ALL_V = {k for k, _ in VCODECS}
+CONTAINER_V = {"mov": _ALL_V, "mp4": {"copy", "h264", "hevc"}, "mkv": _ALL_V}
+CONTAINER_A = {"mov": {"pcm16", "pcm24", "aac", "alac"}, "mp4": {"aac", "alac", "flac", "opus"},
+               "mkv": {"pcm16", "pcm24", "aac", "flac", "opus"}}
+COPY_IN = {"mov": COPY_OK, "mp4": {"h264", "hevc", "av1", "mpeg4"}, "mkv": None}   # None = anything
+SPEEDS = [("veryfast", "Very fast"), ("faster", "Faster"), ("fast", "Fast"), ("medium", "Medium"),
+          ("slow", "Slow (smaller)"), ("slower", "Slower")]
+NVENC_PRESET = {"veryfast": "p2", "faster": "p3", "fast": "p4", "medium": "p5", "slow": "p6", "slower": "p7"}
+HEIGHTS = [(0, "Original"), (2160, "2160p (4K)"), (1440, "1440p"), (1080, "1080p"), (720, "720p"), (576, "576p"),
+           (480, "480p")]
+FPS_LIST = [("", "Original"), ("24000/1001", "23.976"), ("24", "24"), ("25", "25"), ("30000/1001", "29.97"),
+            ("30", "30"), ("50", "50"), ("60000/1001", "59.94"), ("60", "60")]
+KEYFRAMES = [("auto", "Encoder default"), ("scene", "At scene cuts (AMVerge)"), ("1s", "Every second"),
+             ("intra", "Every frame")]
+LOUDNESS = [(0, "Off"), (-14, "−14 LUFS (YouTube, social)"), (-16, "−16 LUFS"), (-23, "−23 LUFS (broadcast)")]
+ABITRATES = [128, 160, 192, 256, 320]
+
+DEFAULT_FORMAT = dict(container="mov", vcodec="copy", encoder="cpu", qmode="crf", crf=18, bitrate=12.0,
+                      speed="medium", height=0, fps="", deint="auto", keyframes="auto", depth=8,
+                      acodec="pcm16", abitrate=256, samplerate=48000, channels=2, loudness=0,
+                      chapters=False, subs=False, wav=False)
+
+FORMAT_PRESETS = [
+    ("edit", "Editing · MOV · original video", {}),
+    ("prores_lt", "Editing · MOV · ProRes 422 LT", dict(vcodec="prores1")),
+    ("prores", "Editing · MOV · ProRes 422", dict(vcodec="prores2")),
+    ("prores_hq", "Editing · MOV · ProRes 422 HQ", dict(vcodec="prores3")),
+    ("mp4", "Small · MP4 · H.264", dict(container="mp4", vcodec="h264", crf=20, acodec="aac", abitrate=256)),
+    ("mp4_hevc", "Smaller · MP4 · H.265", dict(container="mp4", vcodec="hevc", crf=22, depth=10, acodec="aac",
+                                               abitrate=192)),
+    ("amverge", "AMVerge · MP4 · H.264, keyframes at scene cuts",
+     dict(container="mp4", vcodec="h264", crf=16, keyframes="scene", acodec="aac", abitrate=320)),
+]
+PRESET_HELP = {
+    "edit": "Picture copied 1:1 (no quality loss, fast), audio as PCM – the classic for Premiere / After Effects.",
+    "prores_lt": "Smooth to edit, big files (~ 40 GB per hour at 1080p).",
+    "prores": "Smooth to edit, bigger files (~ 60 GB per hour at 1080p).",
+    "prores_hq": "Highest ProRes quality, very big files (~ 90 GB per hour at 1080p).",
+    "mp4": "Small files for watching, sharing or keeping – H.264 plays everywhere.",
+    "mp4_hevc": "About half the size of H.264 at the same quality; slower to encode, heavier to edit.",
+    "amverge": "For AMVerge's keyframe scene detection: every scene cut becomes a keyframe, so AMVerge splits "
+               "the video at the real cuts (fast, no AI needed there).",
+    "custom": "Your own settings from the Advanced tab.",
+}
+CUSTOM_PRESET = "custom"
+
+
+def preset_format(key):
+    for k, _, over in FORMAT_PRESETS:
+        if k == key:
+            return dict(DEFAULT_FORMAT, **over)
+    return dict(DEFAULT_FORMAT)
+
+
+def normalize_format(f):
+    """Fills missing keys, fixes values that don't fit together (e.g. PCM in MP4)."""
+    out = dict(DEFAULT_FORMAT)
+    if isinstance(f, dict):
+        for k in out:
+            if k in f and f[k] is not None:
+                try:
+                    out[k] = type(DEFAULT_FORMAT[k])(f[k]) if not isinstance(DEFAULT_FORMAT[k], bool) \
+                        else (f[k] in (True, "true", "1", 1))
+                except (TypeError, ValueError):
+                    pass
+    if out["container"] not in MUXER:
+        out["container"] = "mov"
+    if out["vcodec"] not in CONTAINER_V[out["container"]]:
+        out["vcodec"] = "h264" if out["container"] == "mp4" else "copy"
+    if out["acodec"] not in CONTAINER_A[out["container"]]:
+        out["acodec"] = "aac" if out["container"] == "mp4" else "pcm16"
+    if out["encoder"] not in ("cpu", "nvenc"):
+        out["encoder"] = "cpu"
+    if out["vcodec"] not in ("h264", "hevc"):
+        out["encoder"] = "cpu"
+    if out["depth"] not in (8, 10):
+        out["depth"] = 8
+    if out["vcodec"] == "h264" and out["encoder"] == "nvenc":
+        out["depth"] = 8                  # NVENC has no 10-bit H.264
+    out["crf"] = max(0, min(51, int(out["crf"])))
+    out["bitrate"] = max(0.5, min(400.0, float(out["bitrate"])))
+    if out["speed"] not in dict(SPEEDS):
+        out["speed"] = "medium"
+    if out["keyframes"] not in dict(KEYFRAMES):
+        out["keyframes"] = "auto"
+    if out["deint"] not in ("auto", "off"):
+        out["deint"] = "auto"
+    if out["fps"] not in dict(FPS_LIST):
+        out["fps"] = ""
+    if out["height"] not in dict(HEIGHTS):
+        out["height"] = 0
+    if out["samplerate"] not in (0, 44100, 48000):
+        out["samplerate"] = 48000
+    if out["channels"] not in (0, 1, 2):
+        out["channels"] = 2
+    if out["loudness"] not in dict(LOUDNESS):
+        out["loudness"] = 0
+    if out["container"] != "mkv":
+        out["subs"] = False
+    return out
+
+
+def match_preset(f):
+    f = normalize_format(f)
+    for k, _, _ in FORMAT_PRESETS:
+        if normalize_format(preset_format(k)) == f:
+            return k
+    return CUSTOM_PRESET
+
+
+def fps_float(fr, default=24.0):
+    try:
+        if not fr:
+            return default
+        if "/" in str(fr):
+            a, b = str(fr).split("/", 1)
+            return float(a) / float(b) if float(b) else default
+        return float(fr)
+    except (TypeError, ValueError):
+        return default
+
+
+def is_reencode(f):
+    return f["vcodec"] != "copy"
+
+
+def format_summary(f):
+    f = normalize_format(f)
+    v = VCODEC_LABEL[f["vcodec"]].replace(" (no re-encode)", " video").replace(" (HEVC)", "")
+    if f["vcodec"] in ("h264", "hevc"):
+        q = f"CRF {f['crf']}" if f["qmode"] == "crf" else f"{f['bitrate']:g} Mbit/s"
+        v += f" {q}" + (" · NVIDIA" if f["encoder"] == "nvenc" else "") + (" · 10-bit" if f["depth"] == 10 else "")
+    if is_reencode(f) and f["height"]:
+        v += f" · {f['height']}p"
+    if is_reencode(f) and f["fps"]:
+        v += f" · {dict(FPS_LIST)[f['fps']]} fps"
+    if is_reencode(f) and f["keyframes"] != "auto" and f["vcodec"] in ("h264", "hevc"):
+        v += " · " + {"scene": "keyframes at cuts", "1s": "keyframe every second", "intra": "all keyframes"}[f["keyframes"]]
+    a = ACODEC_SHORT[f["acodec"]]
+    if f["acodec"] in ("aac", "opus"):
+        a += f" {f['abitrate']} kbps"
+    sr = {0: "orig. rate", 44100: "44.1 kHz", 48000: "48 kHz"}[f["samplerate"]]
+    ch = {0: "orig. channels", 1: "mono", 2: "stereo"}[f["channels"]]
+    extra = [x for x, on in (("chapters", f["chapters"]), ("subtitles", f["subs"]), ("+ WAV", f["wav"])) if on]
+    if f["loudness"]:
+        extra.insert(0, f"{f['loudness']} LUFS")
+    return f"{f['container'].upper()} · {v} · {a} · {sr} {ch}" + ("  ·  " + ", ".join(extra) if extra else "")
+
+
+def copy_possible(f, info):
+    ok = COPY_IN[f["container"]]
+    return ok is None or (info.get("vcodec") or "") in ok
+
+
+MAX_CUTS = 3200     # keeps the command line short enough for Windows (~ 9 characters per cut)
+
+
+def detect_scene_cuts(src, duration, on_progress=None, cancel_event=None, threshold=0.3):
+    """Times (s, source timeline) where the picture changes a lot - scene cuts. Decodes the whole video once
+    (small, so it's quick)."""
+    cuts = []
+
+    def line(text):
+        m = re.search(r"pts_time:\s*([0-9]+(?:\.[0-9]+)?)", text)
+        if m:
+            cuts.append(float(m.group(1)))
+    run_ffmpeg([*inp(src), "-map", "0:v:0", "-an", "-sn", "-dn",
+                "-vf", f"scale=320:-2,select='gt(scene,{threshold})',metadata=print", "-f", "null", "-"],
+               duration, on_progress, cancel_event, loglevel="info", on_line=line)
+    return sorted(set(round(c, 3) for c in cuts))
+
+
+def thin_cuts(cuts, limit=MAX_CUTS):
+    """Fewer cuts if there are too many: drops the ones closest to the one before."""
+    gap = 0.25
+    while len(cuts) > limit and gap < 30:
+        out, last = [], -1e9
+        for c in cuts:
+            if c - last >= gap:
+                out.append(c)
+                last = c
+        cuts = out
+        gap *= 1.6
+    return cuts[:limit]
+
+
+def video_args(f, info, encoder_ok=has_encoder, cuts=None):
+    """-> (ffmpeg args for the picture, note for the log). Copy that can't work falls back to a re-encode.
+    cuts: scene cut times on the output timeline - get a keyframe each (keyframes 'At scene cuts')."""
+    f = dict(f)
+    note = ""
+    if f["vcodec"] == "copy":
+        if copy_possible(f, info):
+            return ["-c:v", "copy"] + (["-tag:v", "hvc1"] if info.get("vcodec") == "hevc"
+                                       and f["container"] in ("mov", "mp4") else []), ""
+        alt = "prores2" if f["container"] == "mov" else "h264"
+        note = (f"{(info.get('vcodec') or '?').upper()} can't be copied into {f['container'].upper()} – "
+                f"using {VCODEC_LABEL[alt]}")
+        f["vcodec"] = alt
+        if alt == "h264":
+            f["crf"] = min(f["crf"], 18)
+    vc = f["vcodec"]
+    fps = fps_float(f["fps"] or info.get("fps"))
+    vf = []
+    if f["deint"] == "auto" and info.get("interlaced"):
+        vf.append("bwdif=mode=send_frame:deint=interlaced")
+    if f["height"] and int(info.get("height") or 0) != f["height"]:
+        vf.append(f"scale=-2:{f['height']}:flags=lanczos")
+    if f["fps"]:
+        vf.append(f"fps={f['fps']}")
+    args = []
+    if vf:
+        args += ["-vf", ",".join(vf)]
+    if not f["fps"] and info.get("fps"):
+        args += ["-r", info["fps"]]           # constant frame rate for editing programs
+    if vc.startswith("prores"):
+        return args + ["-c:v", "prores_ks", "-profile:v", vc[-1], "-pix_fmt", "yuv422p10le", "-vendor", "apl0"], note
+    if vc.startswith("dnxhr"):
+        return args + ["-c:v", "dnxhd", "-profile:v", vc, "-pix_fmt",
+                       "yuv422p10le" if vc == "dnxhr_hqx" else "yuv422p"], note
+    key = round(fps * 10)
+    one = max(1, round(fps))
+    nvenc = f["encoder"] == "nvenc" and encoder_ok(f"{vc}_nvenc")
+    if f["encoder"] == "nvenc" and not nvenc:
+        note = (note + " · " if note else "") + "NVIDIA encoder not available – using the CPU"
+    ten = f["depth"] == 10 and not (vc == "h264" and nvenc)
+    if nvenc:
+        args += ["-c:v", f"{vc}_nvenc", "-preset", NVENC_PRESET[f["speed"]]]
+        if f["qmode"] == "crf":
+            args += ["-rc", "vbr", "-cq", str(f["crf"]), "-b:v", "0"]
+        else:
+            br = f["bitrate"]
+            args += ["-rc", "vbr", "-b:v", f"{br:g}M", "-maxrate", f"{br * 1.5:g}M", "-bufsize", f"{br * 2:g}M"]
+        args += ["-pix_fmt", "p010le" if ten else "yuv420p"]
+        if vc == "hevc" and ten:
+            args += ["-profile:v", "main10"]
+        kf = f["keyframes"]
+        if kf == "scene":
+            args += ["-g", str(key), "-rc-lookahead", "20", "-no-scenecut", "0", "-forced-idr", "1"]
+            if cuts:
+                args += ["-force_key_frames", ",".join(f"{t:.3f}" for t in cuts)]
+        elif kf == "1s":
+            args += ["-g", str(one), "-no-scenecut", "1"]
+        elif kf == "intra":
+            args += ["-g", "1"]
+    else:
+        lib = "libx264" if vc == "h264" else "libx265"
+        args += ["-c:v", lib, "-preset", f["speed"]]
+        if f["qmode"] == "crf":
+            args += ["-crf", str(f["crf"])]
+        else:
+            br = f["bitrate"]
+            args += ["-b:v", f"{br:g}M", "-maxrate", f"{br * 1.5:g}M", "-bufsize", f"{br * 2:g}M"]
+        args += ["-pix_fmt", "yuv420p10le" if ten else "yuv420p"]
+        params = {"auto": [], "scene": [f"keyint={key}", "min-keyint=1", "scenecut=40"],
+                  "1s": [f"keyint={one}", f"min-keyint={one}", "scenecut=0"], "intra": ["keyint=1"]}[f["keyframes"]]
+        if lib == "libx265":
+            params = ["log-level=error"] + params
+            if f["keyframes"] == "scene":
+                params.append("open-gop=0")
+        if params:
+            args += [f"-{lib[3:]}-params", ":".join(params)]
+        if f["keyframes"] == "scene" and cuts:
+            args += ["-force_key_frames", ",".join(f"{t:.3f}" for t in cuts), "-forced-idr", "1"]
+    if vc == "hevc" and f["container"] in ("mov", "mp4"):
+        args += ["-tag:v", "hvc1"]            # so Apple / Premiere read it
+    return args, note
+
+
+def audio_codec_args(f):
+    ac = f["acodec"]
+    if ac == "pcm16":
+        return ["-c:a", "pcm_s16le"]
+    if ac == "pcm24":
+        return ["-c:a", "pcm_s24le"]
+    if ac == "aac":
+        return ["-c:a", "aac", "-b:a", f"{int(f['abitrate'])}k"]
+    if ac == "flac":
+        return ["-c:a", "flac"]
+    if ac == "alac":
+        return ["-c:a", "alac"]
+    if ac == "opus":
+        return ["-c:a", "libopus", "-b:a", f"{int(f['abitrate'])}k"]
+    return ["-c:a", "pcm_s16le"]
+
+
+def loudness_filter(f):
+    return f"loudnorm=I={int(f['loudness'])}:TP=-1.5:LRA=11" if f.get("loudness") else ""
+
+
+def out_samplerate(f, track_sr):
+    if f["acodec"] == "opus":
+        return 48000                          # Opus only knows 48 kHz
+    return f["samplerate"] or int(track_sr or 48000)
+
+
+# ----------------------------------------------------------------------------
 # Export worker
 # ----------------------------------------------------------------------------
 
@@ -1376,13 +1724,16 @@ class Worker(QtCore.QThread):
         self.log(f"▶ {job['name']}  [{audio_label(info['audio'][a])}]"
                  + (f"  · Channels: {chdesc}" if chdesc else ""))
 
+        fmt = o["fmt"]
         if passthrough:
             self.sig_status.emit(row, "Exporting …", "run")
-            out_ch = o["channels"] or (None if job["all_ch"] else 2)
+            out_ch = fmt["channels"] or (None if job["all_ch"] else 2)
             title = f"Original ({chdesc})" if chdesc else "Original"
+            af = join_filters(align_filter(info["audio"][a], info["vstart"]), afilter, loudness_filter(fmt))
             self.mux(job, [], [title], out_path, lang, audio_map=f"0:a:{a}", base=0.0,
-                     audio_filter=join_filters(align_filter(info["audio"][a], info["vstart"]), afilter),
-                     out_channels=out_ch)
+                     audio_filter=af, out_channels=out_ch)
+            if fmt["wav"]:
+                self.write_wavs(job, [], [title], out_path, audio_map=f"0:a:{a}", audio_filter=af, out_channels=out_ch)
             return "ok"
 
         paths = self.get_stems(job, stems, workdir, afilter, chdesc)
@@ -1398,8 +1749,15 @@ class Worker(QtCore.QThread):
             audio_inputs = [mix_wavs([paths[s] for s in stems], workdir / "mix.wav", self.log)]
             titles = [" + ".join(STEM_LABEL[s] for s in stems)]
 
-        self.sig_status.emit(row, "Exporting MOV …", "run")
-        self.mux(job, audio_inputs, titles, out_path, lang, base=0.85, out_channels=o["channels"] or 2)
+        self.sig_status.emit(row, f"Exporting {fmt['container'].upper()} …", "run")
+        loud = loudness_filter(fmt) if len(audio_inputs) == 1 else ""
+        if fmt["loudness"] and len(audio_inputs) > 1:
+            self.log("  Loudness: not used for separate tracks (each stem keeps its level)")
+        self.mux(job, audio_inputs, titles, out_path, lang, base=0.85, out_channels=fmt["channels"] or 2,
+                 audio_filter=loud or None)
+        if fmt["wav"]:
+            self.write_wavs(job, audio_inputs, titles, out_path, audio_filter=loud or None,
+                            out_channels=fmt["channels"] or 2)
         return "ok"
 
     def get_stems(self, job, needed, workdir, afilter=None, chdesc=""):
@@ -1471,29 +1829,55 @@ class Worker(QtCore.QThread):
             for k in range(len(audio_inputs)):
                 args += ["-map", f"{k + 1}:a:0"]
 
-        vm, note = video_mode_for(o["video"], info)
+        fmt = o["fmt"]
+        cuts = None
+        if fmt["keyframes"] == "scene" and (fmt["vcodec"] in ("h264", "hevc")
+                                            or (fmt["vcodec"] == "copy" and not copy_possible(fmt, info))):
+            self.sig_status.emit(job["row"], "Finding scene cuts …", "run")
+            span = (1 - base) * 0.3
+            found = detect_scene_cuts(src, info["duration"], lambda f: self.prog(base + span * f), self.cancel_event)
+            half = 0.5 / fps_float(info.get("fps"))     # a keyframe goes on the first frame at / after the time
+            cuts = thin_cuts([round(c - info["vstart"] - half, 3) for c in found if c - info["vstart"] > 0.1])
+            self.log(f"  Scene cuts: {len(found)} found" + (f", {len(cuts)} used" if len(cuts) != len(found) else "")
+                     + " – each gets a keyframe")
+            base += span
+            self.sig_status.emit(job["row"], f"Exporting {fmt['container'].upper()} …", "run")
+        vargs, note = video_args(fmt, info, cuts=cuts)
         if note:
             self.log(f"  {note}")
-        if vm == "copy":
-            args += ["-c:v", "copy"]
-        else:
-            args += ["-c:v", "prores_ks", "-profile:v", vm[-1], "-pix_fmt", "yuv422p10le", "-vendor", "apl0"]
-            if info.get("fps"):
-                args += ["-r", info["fps"]]
-
+        nvenc = any(str(x).endswith("_nvenc") for x in vargs)
+        vpos = len(args)
+        args += vargs
+        track_sr = info["audio"][job["audio"]]["sr"]
         if audio_filter:
             args += ["-af", audio_filter]
-        args += ["-c:a", "pcm_s16le", "-ar", o["samplerate"]]
+        args += audio_codec_args(fmt) + ["-ar", out_samplerate(fmt, track_sr)]
         if out_channels:
             args += ["-ac", out_channels]
         for k, t in enumerate(titles):
-            # MOV stores track names as handler_name
-            args += [f"-metadata:s:a:{k}", f"handler_name={t}", f"-metadata:s:a:{k}", f"language={lang}"]
-
-        tmp_out = out_path.with_name(out_path.stem + ".part.mov")
-        args += ["-map_metadata", "-1", "-map_chapters", "-1", "-movflags", "+faststart", "-f", "mov", tmp_out]
+            # MOV stores track names as handler_name, MKV / MP4 as title
+            args += [f"-metadata:s:a:{k}", f"handler_name={t}", f"-metadata:s:a:{k}", f"title={t}",
+                     f"-metadata:s:a:{k}", f"language={lang}"]
+        if fmt["subs"] and fmt["container"] == "mkv":
+            args += ["-map", "0:s?", "-c:s", "copy"]
+        ext = fmt["container"]
+        tmp_out = out_path.with_name(out_path.stem + ".part." + ext)
+        args += ["-map_metadata", "-1", "-map_chapters", "0" if fmt["chapters"] else "-1"]
+        if ext in ("mov", "mp4"):
+            args += ["-movflags", "+faststart"]
+        args += ["-f", MUXER[ext], tmp_out]
         try:
-            run_ffmpeg(args, info["duration"], lambda f: self.prog(base + (1 - base) * f), self.cancel_event)
+            try:
+                run_ffmpeg(args, info["duration"], lambda f: self.prog(base + (1 - base) * f), self.cancel_event)
+            except Cancelled:
+                raise
+            except Exception as e:
+                if not nvenc:
+                    raise
+                self.log(f"  NVIDIA encoder failed ({str(e).splitlines()[0][:120]}) – trying again on the CPU")
+                cpu = dict(fmt, encoder="cpu")
+                args = args[:vpos] + video_args(cpu, info, cuts=cuts)[0] + args[vpos + len(vargs):]
+                run_ffmpeg(args, info["duration"], lambda f: self.prog(base + (1 - base) * f), self.cancel_event)
             os.replace(tmp_out, out_path)
         finally:
             if tmp_out.exists():
@@ -1501,6 +1885,29 @@ class Worker(QtCore.QThread):
                     tmp_out.unlink()
                 except OSError:
                     pass
+
+    def write_wavs(self, job, audio_inputs, titles, out_path, audio_map=None, audio_filter=None, out_channels=2):
+        """Audio as WAV file(s) next to the video (Advanced -> Extras)."""
+        fmt = self.opts["fmt"]
+        info = job["info"]
+        sr = out_samplerate(dict(fmt, acodec="pcm16"), info["audio"][job["audio"]]["sr"])
+        codec = "pcm_s24le" if fmt["acodec"] == "pcm24" else "pcm_s16le"
+        sources = [("map", audio_map)] if audio_map else [("file", p) for p in audio_inputs]
+        for k, (kind, val) in enumerate(sources):
+            name = out_path.stem + (f"_{safe_filename(titles[k])}" if len(sources) > 1 else "") + ".wav"
+            dst = out_path.with_name(name)
+            if kind == "map":
+                args = [*inp(job["src"]), "-map", val]
+            else:
+                args = ["-i", val, "-map", "0:a:0"]
+            if audio_filter:
+                args += ["-af", audio_filter]
+            args += ["-vn", "-c:a", codec, "-ar", sr]
+            if out_channels:
+                args += ["-ac", out_channels]
+            args += ["-rf64", "auto", dst]
+            run_ffmpeg(args, info["duration"], None, self.cancel_event)
+            self.log(f"  + {dst.name}")
 
 
 # ----------------------------------------------------------------------------
@@ -2009,6 +2416,351 @@ class AppUpdateThread(QtCore.QThread):
             elif "urlopen error" in msg or "timed out" in msg:
                 msg = "no connection to GitHub – are you online?"
             self.failed.emit(msg)
+
+
+# ----------------------------------------------------------------------------
+# Repair (Settings -> Repair): checks everything the app needs, fixes what it can in place
+# ----------------------------------------------------------------------------
+
+REPAIR_CHECKS = [("app", "App file"), ("packages", "Python packages"), ("gpu", "Graphics card"),
+                 ("ffmpeg", "FFmpeg"), ("models", "AI models"), ("start", "Shortcuts + launcher"),
+                 ("settings", "Settings"), ("leftovers", "Leftovers")]
+
+
+def _dir_size(p):
+    try:
+        return sum(f.stat().st_size for f in Path(p).rglob("*") if f.is_file())
+    except OSError:
+        return 0
+
+
+def _run_quiet(args, timeout=180):
+    return subprocess.run([str(a) for a in args], capture_output=True, text=True, encoding="utf-8",
+                          errors="replace", creationflags=CREATE_NO_WINDOW, timeout=timeout)
+
+
+def _write_launcher(pyw, script):
+    """launcher.txt for RawPrep.exe (UTF-16LE, no BOM): line 1 pythonw.exe, line 2 the app file."""
+    (APP_DIR / "launcher.txt").write_bytes(f"{pyw}\r\n{script}\r\n".encode("utf-16-le"))
+
+
+def _make_shortcuts(pyw, script, icon):
+    q = lambda x: str(x).replace("'", "''")   # noqa: E731 - PowerShell single quotes
+    pyw, script, icon, app_dir = q(pyw), q(script), q(icon), q(APP_DIR)
+    ps = (
+        "$ws = New-Object -ComObject WScript.Shell; "
+        "foreach ($d in @([Environment]::GetFolderPath('Desktop'), [Environment]::GetFolderPath('Programs'))) { "
+        f"$l = $ws.CreateShortcut((Join-Path $d '{APP_NAME}.lnk')); $l.TargetPath = '{pyw}'; "
+        f"$l.Arguments = '\"{script}\"'; $l.WorkingDirectory = '{app_dir}'; "
+        f"$l.IconLocation = '{icon},0'; $l.Description = 'Raws to edit-ready MOVs'; $l.Save() }}")
+    r = _run_quiet(["powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", ps], 60)
+    return r.returncode == 0
+
+
+class RepairThread(QtCore.QThread):
+    item = Signal(str, str, str)        # check key, state (run / ok / fixed / warn / err), text
+    done = Signal(object)               # {"restart": bool, "setup": bool, "fixed": int, "problems": int}
+
+    def __init__(self, session_dir=None, out_dir="", parent=None):
+        super().__init__(parent)
+        self.session_dir = Path(session_dir) if session_dir else None
+        self.out_dir = out_dir
+        self.res = {"restart": False, "setup": False, "fixed": 0, "problems": 0}
+
+    def say(self, key, state, text):
+        if state in ("fixed",):
+            self.res["fixed"] += 1
+        if state in ("warn", "err"):
+            self.res["problems"] += 1
+        self.item.emit(key, state, text)
+
+    def run(self):
+        for key, _ in REPAIR_CHECKS:
+            self.item.emit(key, "run", "checking …")
+            try:
+                getattr(self, "_" + key)()
+            except Exception as e:
+                self.say(key, "warn", f"check failed: {str(e).splitlines()[0][:160] if str(e) else e}")
+                write_log_file(f"Repair {key}:\n{traceback.format_exc()}")
+        self.done.emit(self.res)
+
+    # -- the checks
+    def _app(self):
+        import hashlib
+        script = Path(__file__).resolve()
+        data = script.read_bytes()
+        try:
+            compile(data.decode("utf-8"), script.name, "exec")
+        except (SyntaxError, UnicodeDecodeError):
+            pass   # can't really happen while it runs - the GitHub copy below fixes it anyway
+        try:
+            info = check_app_update()
+        except Exception:
+            self.say("app", "warn", f"{APP_VERSION} – could not reach GitHub to compare (offline?)")
+            return
+        if info.get("newer"):
+            self.say("app", "warn", f"{APP_VERSION} is fine – version {info.get('version')} is available "
+                                    "(Update app, bottom right)")
+            return
+        if info.get("version") == APP_VERSION and info.get("sha256") \
+                and hashlib.sha256(data).hexdigest() != info["sha256"]:
+            install_app_update(info, script)
+            self.res["restart"] = True
+            self.say("app", "fixed", f"{APP_VERSION} was changed or damaged – loaded again from GitHub "
+                                     "(restart RawPrep)")
+            return
+        if not (APP_DIR / "icon.ico").is_file():
+            try:
+                (APP_DIR / "icon.ico").write_bytes(fetch_bytes(info.get("base", UPDATE_BASE) + "icon.ico", timeout=30))
+                self.say("app", "fixed", f"{APP_VERSION} OK – icon restored")
+                return
+            except Exception:
+                pass
+        self.say("app", "ok", f"{APP_VERSION} – same as on GitHub")
+
+    def _packages(self):
+        py = _console_python()
+        mods = [("numpy", "numpy"), ("soundfile", "soundfile"), ("demucs", "demucs.apply"), ("torch", "torch")]
+        bad = []
+        for pkg, mod in mods:
+            r = _run_quiet([py, "-c", f"import {mod}"], 240)
+            if r.returncode != 0:
+                bad.append(pkg)
+        if not bad:
+            vers = ", ".join(f"{p} {installed_version(p) or '?'}" for p in ("torch", "demucs"))
+            self.say("packages", "ok", vers)
+            return
+        if "torch" in bad:
+            self.res["setup"] = True
+            self.say("packages", "err", "PyTorch missing or broken – needs “Run full setup”")
+            return
+        args = [py, "-m", "pip", "install", "-q", "--disable-pip-version-check", "--force-reinstall", *bad]
+        cons = APP_DIR / "constraints.txt"
+        if cons.is_file():
+            args += ["-c", cons]
+        variant = torch_variant()
+        if variant != "cpu":
+            args += ["--extra-index-url", TORCH_INDEX + variant]
+        r = _run_quiet(args, 900)
+        if r.returncode == 0:
+            self.say("packages", "fixed", "reinstalled: " + ", ".join(bad))
+        else:
+            self.res["setup"] = True
+            self.say("packages", "err", "could not reinstall " + ", ".join(bad) + " – needs “Run full setup”")
+
+    def _gpu(self):
+        py = _console_python()
+        r = _run_quiet([py, "-c", "import torch; ok = torch.cuda.is_available(); "
+                                  "print(torch.__version__, ok, torch.cuda.get_device_name(0) if ok else '')"], 240)
+        if r.returncode != 0:
+            self.say("gpu", "warn", "unknown (PyTorch not usable)")
+            return
+        parts = (r.stdout.strip().splitlines() or [""])[-1].split(" ", 2)
+        ver = parts[0] if parts else "?"
+        ok = len(parts) > 1 and parts[1] == "True"
+        name = parts[2] if len(parts) > 2 else ""
+        smi = shutil.which("nvidia-smi")
+        if ok:
+            self.say("gpu", "ok", f"{name} · torch {ver}")
+        elif "+cu" in ver:
+            self.say("gpu", "warn", "GPU build, but the card doesn't answer – update the NVIDIA driver")
+        elif smi:
+            self.res["setup"] = True
+            self.say("gpu", "warn", "NVIDIA card, but CPU build of PyTorch – “Run full setup” (AI much faster)")
+        else:
+            self.say("gpu", "ok", "no NVIDIA card – the AI runs on the CPU (slower)")
+
+    def _ffmpeg(self):
+        global FFMPEG, FFPROBE, FFPLAY, _ENCODERS
+        refresh_path()
+        FFMPEG, FFPROBE, FFPLAY = find_tool("ffmpeg"), find_tool("ffprobe"), find_tool("ffplay")
+        _ENCODERS = None
+        v = ffmpeg_version() if FFMPEG else None
+        if FFMPEG and FFPROBE and v:
+            extra = " · NVIDIA encoder" if has_encoder("h264_nvenc") else ""
+            self.say("ffmpeg", "ok", f"{v}{extra}")
+        else:
+            self.res["setup"] = True
+            self.say("ffmpeg", "err", "FFmpeg / FFprobe not found – needs “Run full setup”")
+
+    def _models(self):
+        sizes = None
+        try:
+            rel = model_release()
+            if rel.get("tag") == MODEL_TAG:
+                sizes = rel.get("assets")
+        except Exception:
+            pass
+        state = model_state(sizes)
+        fix = [n for n, st, _, _ in state if st == "damaged" or (st == "missing" and n in MODELS_FAST)]
+        if fix:
+            MODEL_DIR.mkdir(parents=True, exist_ok=True)
+            for n in fix:
+                self.item.emit("models", "run", f"downloading {n} …")
+                (MODEL_DIR / n).unlink(missing_ok=True)
+                download_file(MODEL_URL + n, MODEL_DIR / n)
+            self.say("models", "fixed", f"downloaded again: {len(fix)} file(s)")
+            return
+        have = sum(1 for _, st, _, _ in state if st == "ok")
+        hq = "all 3 (standard + high quality)" if have == len(MODELS_HQ) else \
+            "standard model OK (high quality models come on first use)"
+        self.say("models", "ok", hq + ("" if sizes else " · sizes not compared (offline)"))
+
+    def _start(self):
+        if not WIN:
+            self.say("start", "ok", "only needed on Windows")
+            return
+        exe = Path(sys.executable)
+        pyw = exe.with_name("pythonw.exe") if exe.with_name("pythonw.exe").exists() else exe
+        script = Path(__file__).resolve()
+        lt = APP_DIR / "launcher.txt"
+        fixed = []
+        want = f"{pyw}\r\n{script}\r\n"
+        try:
+            cur = lt.read_bytes().decode("utf-16-le") if lt.is_file() else ""
+        except (OSError, UnicodeDecodeError):
+            cur = ""
+        if cur != want:
+            _write_launcher(pyw, script)
+            fixed.append("launcher")
+        desk = Path(os.environ.get("USERPROFILE", "")) / "Desktop" / f"{APP_NAME}.lnk"
+        try:
+            import ctypes.wintypes
+            buf = ctypes.create_unicode_buffer(260)
+            ctypes.windll.shell32.SHGetFolderPathW(None, 0x10, None, 0, buf)   # CSIDL_DESKTOPDIRECTORY
+            if buf.value:
+                desk = Path(buf.value) / f"{APP_NAME}.lnk"
+        except Exception:
+            pass
+        if not desk.is_file():
+            if _make_shortcuts(pyw, script, APP_DIR / "icon.ico"):
+                fixed.append("shortcuts")
+            else:
+                self.say("start", "warn", "could not create the shortcuts – “Run full setup” does it")
+                return
+        if fixed:
+            self.say("start", "fixed", "made again: " + ", ".join(fixed))
+        else:
+            self.say("start", "ok", "desktop shortcut and RawPrep.exe launcher OK")
+
+    def _settings(self):
+        s = QtCore.QSettings(ORG_NAME, SETTINGS_APP)
+        fixed = []
+        theme = s.value("theme", DEFAULT_THEME)
+        try:
+            custom = valid_base(json.loads(s.value("custom_colors", "") or "null"))
+        except (TypeError, ValueError):
+            custom = None
+            s.remove("custom_colors")
+            fixed.append("own colors")
+        if theme not in THEMES and not (theme == CUSTOM_THEME and custom):
+            s.setValue("theme", DEFAULT_THEME)
+            fixed.append("theme")
+        acc = str(s.value("accent", DEFAULT_ACCENT) or "")
+        if not re.match(r"^#[0-9a-fA-F]{6}$", acc):
+            s.setValue("accent", DEFAULT_ACCENT)
+            fixed.append("accent color")
+        try:
+            fmt = json.loads(s.value("format", "") or "null")
+        except (TypeError, ValueError):
+            fmt = None
+            fixed.append("format")
+        if fmt is not None and normalize_format(fmt) != fmt:
+            s.setValue("format", json.dumps(normalize_format(fmt)))
+            fixed.append("format")
+        try:
+            raw = s.value("update_result", "")
+            if raw:
+                json.loads(raw)
+        except (TypeError, ValueError):
+            s.remove("update_result")
+            fixed.append("update info")
+        s.sync()
+        if fixed:
+            self.say("settings", "fixed", "reset: " + ", ".join(sorted(set(fixed))))
+        else:
+            self.say("settings", "ok", "everything valid")
+
+    def _leftovers(self):
+        freed = 0
+        n = 0
+        tmp = Path(tempfile.gettempdir())
+        now = time.time()
+        for pat in ("rawprep_*", "movmaker_*"):
+            for d in tmp.glob(pat):
+                if not d.is_dir() or (self.session_dir and d.resolve() == self.session_dir.resolve()):
+                    continue
+                try:
+                    if now - d.stat().st_mtime < 6 * 3600:
+                        continue
+                except OSError:
+                    continue
+                freed += _dir_size(d)
+                shutil.rmtree(d, ignore_errors=True)
+                n += 1
+        for f in ("updater.py", "updater.json", "movmaker.log"):
+            p = APP_DIR / f
+            if p.is_file():
+                freed += p.stat().st_size
+                p.unlink(missing_ok=True)
+                n += 1
+        for p in APP_DIR.glob("*.new"):
+            freed += p.stat().st_size
+            p.unlink(missing_ok=True)
+            n += 1
+        ui = APP_DIR / "ui"
+        if ui.is_dir():
+            shutil.rmtree(ui, ignore_errors=True)     # style pictures, made again right away
+        if self.out_dir:
+            t = Path(self.out_dir) / ".rawprep_tmp"
+            if t.is_dir():
+                freed += _dir_size(t)
+                shutil.rmtree(t, ignore_errors=True)
+                n += 1
+        if LOG_PATH.is_file() and LOG_PATH.stat().st_size > 20 * 1024 * 1024:
+            try:
+                tail = LOG_PATH.read_bytes()[-2 * 1024 * 1024:]
+                LOG_PATH.write_bytes(tail)
+                n += 1
+            except OSError:
+                pass
+        if n:
+            self.say("leftovers", "fixed", f"removed {n} item(s) · {fmt_size(freed)} freed")
+        else:
+            self.say("leftovers", "ok", "nothing to clean up")
+
+
+def launch_full_setup(info=None):
+    """Downloads setup/RawPrep.exe of the newest version from GitHub (checksum), starts it with /repair
+    as soon as this app has closed. The caller closes the app right after."""
+    import hashlib
+    info = info or check_app_update()
+    base = info.get("base") or UPDATE_BASE
+    if not str(base).startswith(f"https://raw.githubusercontent.com/{UPDATE_REPO}/") and base != UPDATE_BASE:
+        base = UPDATE_BASE
+    data = fetch_bytes(base + "setup/RawPrep.exe", timeout=120)
+    if info.get("setup_sha256") and hashlib.sha256(data).hexdigest() != info["setup_sha256"]:
+        raise RuntimeError("The setup download doesn't match its checksum – try again in a few minutes.")
+    exe = Path(tempfile.gettempdir()) / "RawPrep-Setup.exe"
+    exe.write_bytes(data)
+    if not WIN:
+        return exe
+    cmd = (f"Wait-Process -Id {os.getpid()} -Timeout 90 -ErrorAction SilentlyContinue; "
+           f"Start-Process -FilePath '{exe}' -ArgumentList '/repair'")
+    subprocess.Popen(["powershell", "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", cmd],
+                     creationflags=CREATE_NO_WINDOW)
+    return exe
+
+
+class FullSetupThread(QtCore.QThread):
+    ok = Signal(str)
+    failed = Signal(str)
+
+    def run(self):
+        try:
+            self.ok.emit(str(launch_full_setup()))
+        except Exception as e:
+            self.failed.emit(str(e).strip() or e.__class__.__name__)
 # ----------------------------------------------------------------------------
 # Logo (app icon, header mark): a timeline - three clips (picture, dialogue, the rest) and a playhead.
 # Plain QPainter vectors, so the .ico (tools/make_icon.py) and the header use the same drawing.
@@ -2249,6 +3001,12 @@ QLineEdit:focus {{ border-color: {c['accent']}; }}
 QLineEdit:disabled {{ color: {c['muted']}; }}
 QLineEdit#mono {{ font-family: {mono}; font-size: 12px; }}
 QComboBox {{ background: {c['field']}; border: 1px solid {c['border']}; border-radius: 9px; padding: 6px 10px; }}
+QAbstractSpinBox {{ background: {c['field']}; border: 1px solid {c['border']}; border-radius: 9px; padding: 6px 10px;
+    selection-background-color: {c['accent']}; selection-color: {c['on_accent']}; }}
+QAbstractSpinBox:hover {{ border-color: {c['border_hi']}; }}
+QAbstractSpinBox:focus {{ border-color: {c['accent']}; }}
+QAbstractSpinBox:disabled {{ color: {c['muted']}; }}
+QComboBox QAbstractItemView::item:disabled {{ color: {c['border_hi']}; }}
 QComboBox:hover {{ border-color: {c['border_hi']}; }}
 QComboBox:focus, QComboBox:on {{ border-color: {c['accent']}; }}
 QComboBox:disabled {{ color: {c['muted']}; }}
@@ -3381,6 +4139,163 @@ def color_icon(col, size=16):
     return QtGui.QIcon(pm)
 
 
+class RepairDialog(QtWidgets.QDialog):
+    """Settings -> Repair: runs RepairThread, shows every check with its result."""
+
+    def __init__(self, main, parent=None):
+        super().__init__(parent or main)
+        self.main = main
+        self.setWindowTitle(f"{APP_NAME} – Repair")
+        self.setModal(True)
+        self.resize(720, 480)
+        lay = QtWidgets.QVBoxLayout(self)
+        lay.setContentsMargins(24, 20, 24, 18)
+        lay.setSpacing(10)
+        hd = QtWidgets.QHBoxLayout()
+        hd.setSpacing(10)
+        logo = LogoMark(30)
+        logo.set_colors(main.c)
+        hd.addWidget(logo)
+        hd.addWidget(label("Repair", "h2"))
+        hd.addStretch(1)
+        lay.addLayout(hd)
+        intro = label("RawPrep checks its own file, the Python packages, FFmpeg, the AI models, shortcuts and "
+                      "settings, fixes what it can and cleans up leftovers. Your videos, exports and settings stay.",
+                      "hint")
+        intro.setWordWrap(True)
+        lay.addWidget(intro)
+        self.tree = QtWidgets.QTreeWidget()
+        self.tree.setHeaderLabels(["CHECK", "RESULT"])
+        self.tree.setRootIsDecorated(False)
+        self.tree.setColumnWidth(0, 190)
+        self.tree.setWordWrap(True)
+        self.tree.setTextElideMode(Qt.TextElideMode.ElideNone)
+        self.items = {}
+        for key, text in REPAIR_CHECKS:
+            it = QtWidgets.QTreeWidgetItem([text, "waiting"])
+            it.setIcon(0, make_icon("dot", main.c["border_hi"], 12))
+            it.setForeground(1, QtGui.QBrush(QtGui.QColor(main.c["muted"])))
+            self.tree.addTopLevelItem(it)
+            self.items[key] = it
+        lay.addWidget(self.tree, 1)
+        self.pb = QtWidgets.QProgressBar()
+        self.pb.setRange(0, 0)
+        self.pb.setTextVisible(False)
+        lay.addWidget(self.pb)
+        self.lbl = label("Checking …", "hint")
+        self.lbl.setWordWrap(True)
+        lay.addWidget(self.lbl)
+        bot = QtWidgets.QHBoxLayout()
+        self.btn_setup = tip(QtWidgets.QPushButton("Run full setup …"), "Run full setup",
+                             "Downloads the newest setup from GitHub and runs it: Python environment, PyTorch for "
+                             "your graphics card, packages, FFmpeg, model and shortcuts are checked and put in again "
+                             "where needed. Settings, models and exports stay.")
+        self.btn_setup.setObjectName("chip")
+        self.btn_setup.clicked.connect(self._full_setup)
+        bot.addWidget(self.btn_setup)
+        bot.addStretch(1)
+        self.btn_restart = QtWidgets.QPushButton("Restart RawPrep")
+        self.btn_restart.setObjectName("accent")
+        self.btn_restart.clicked.connect(self._restart)
+        self.btn_restart.hide()
+        bot.addWidget(self.btn_restart)
+        self.btn_close = QtWidgets.QPushButton("Close")
+        self.btn_close.setObjectName("primary")
+        self.btn_close.setMinimumWidth(110)
+        self.btn_close.clicked.connect(self.accept)
+        bot.addWidget(self.btn_close)
+        lay.addLayout(bot)
+        self.res = None
+        self.th = RepairThread(main.session_dir, main.ed_out.text().strip() if main.worker is None else "", self)
+        self.th.item.connect(self._on_item)
+        self.th.done.connect(self._on_done)
+        QtCore.QTimer.singleShot(150, self.th.start)
+
+    def _on_item(self, key, state, text):
+        it = self.items.get(key)
+        if it is None:
+            return
+        c = self.main.c
+        col = {"run": c["warn"], "ok": c["accent_text"], "fixed": c["accent_text"], "warn": c["warn"],
+               "err": c["err"]}.get(state, c["muted"])
+        mark = {"ok": "✓  ", "fixed": "✓  fixed – ", "warn": "!  ", "err": "✗  "}.get(state, "")
+        it.setText(1, mark + text)
+        it.setToolTip(1, text)
+        it.setIcon(0, make_icon("dot", col, 12))
+        it.setForeground(1, QtGui.QBrush(QtGui.QColor(col if state != "ok" else c["text"])))
+
+    def _on_done(self, res):
+        self.res = res
+        self.pb.setRange(0, 1)
+        self.pb.setValue(1)
+        n_fix, n_bad = res.get("fixed", 0), res.get("problems", 0)
+        if res.get("setup"):
+            txt = ("Some things can only be fixed by the full setup – click “Run full setup …”. It loads the newest "
+                   "setup from GitHub and puts in again what is missing (PyTorch for your graphics card, packages, "
+                   "FFmpeg, shortcuts).")
+            state = "warn"
+            self.btn_setup.setObjectName("accent")
+            repolish(self.btn_setup)
+        elif n_fix:
+            txt = f"Done – {n_fix} thing{'s' if n_fix != 1 else ''} fixed."
+            state = "ok"
+        elif n_bad:
+            txt = "Done – see the notes above."
+            state = "warn"
+        else:
+            txt = "Everything is fine."
+            state = "ok"
+        if res.get("restart"):
+            txt += " Restart RawPrep to use the repaired app file."
+            self.btn_restart.show()
+        self.lbl.setText(txt)
+        set_state(self.lbl, state)
+        self.main.apply_theme(self.main.theme, self.main.accent, save=False)   # style pictures again
+
+    def _full_setup(self):
+        if self.main.worker is not None:
+            QtWidgets.QMessageBox.information(self, APP_NAME, "Please wait until the export is finished.")
+            return
+        q = QtWidgets.QMessageBox.question(
+            self, APP_NAME, "RawPrep closes, loads the newest setup from GitHub and runs it.\n\n"
+                            "It keeps your settings, AI models and the Python environment and only puts in again "
+                            "what is missing or broken (PyTorch for your graphics card, packages, FFmpeg, shortcuts)."
+                            "\n\nContinue?")
+        if q != QtWidgets.QMessageBox.StandardButton.Yes:
+            return
+        self.btn_setup.setEnabled(False)
+        self.lbl.setText("Downloading the setup …")
+        set_state(self.lbl, "")
+        th = FullSetupThread(self)
+        th.ok.connect(self._setup_started)
+        th.failed.connect(lambda msg: (self.btn_setup.setEnabled(True), self.lbl.setText("Setup download failed: " + msg),
+                                       set_state(self.lbl, "error")))
+        self._setup_th = th
+        th.start()
+
+    def _setup_started(self, path):
+        self.lbl.setText("The setup starts as soon as RawPrep has closed …")
+        self.accept()
+        QtCore.QTimer.singleShot(200, self.main.close)
+
+    def _restart(self):
+        self.main._restart_path = str(Path(__file__).resolve())
+        self.accept()
+        QtCore.QTimer.singleShot(200, self.main.close)
+
+    def done(self, r):
+        if self.th.isRunning():
+            if QtWidgets.QMessageBox.question(self, APP_NAME, "The repair is still running. Close anyway?") \
+                    != QtWidgets.QMessageBox.StandardButton.Yes:
+                return
+            self.th.wait(3000)
+        super().done(r)
+
+    def showEvent(self, e):
+        super().showEvent(e)
+        set_dark_titlebar(self, self.main.c["dark"])
+
+
 class SettingsDialog(QtWidgets.QDialog):
     def __init__(self, main, page=0):
         super().__init__(main)
@@ -3622,6 +4537,19 @@ class SettingsDialog(QtWidgets.QDialog):
         lay = QtWidgets.QVBoxLayout(w)
         lay.setContentsMargins(2, 14, 2, 2)
         lay.setSpacing(12)
+        lay.addWidget(section("Repair"))
+        rr = QtWidgets.QHBoxLayout()
+        rt = label("Something doesn't work? Repair checks the app, the packages, FFmpeg, the AI models, shortcuts and "
+                   "settings and fixes them.", "hint")
+        rt.setWordWrap(True)
+        rr.addWidget(rt, 1)
+        b = tip(QtWidgets.QPushButton("Repair …"), "repair")
+        b.setObjectName("accent")
+        b.setCursor(Qt.CursorShape.PointingHandCursor)
+        b.clicked.connect(self._repair)
+        rr.addWidget(b, 0, Qt.AlignmentFlag.AlignTop)
+        lay.addLayout(rr)
+        lay.addSpacing(6)
         lay.addWidget(section("Help"))
         self.cb_tips = QtWidgets.QCheckBox("Show help when hovering over buttons and options")
         tip(self.cb_tips, "Hover help", "Short explanations like this one. Turn off once you know the app.")
@@ -3661,6 +4589,12 @@ class SettingsDialog(QtWidgets.QDialog):
         lay.addStretch(1)
         return w
 
+    def _repair(self):
+        if self.main.worker is not None:
+            QtWidgets.QMessageBox.information(self, APP_NAME, "Please wait until the export is finished.")
+            return
+        RepairDialog(self.main, self).exec()
+
     def _app_auto(self, on):
         self.main.settings.setValue("auto_app_update", "true" if on else "false")
         if on:
@@ -3687,6 +4621,11 @@ class SettingsDialog(QtWidgets.QDialog):
         b.setCursor(Qt.CursorShape.PointingHandCursor)
         b.clicked.connect(lambda: (self.accept(), self.main._check_app_update(manual=True)))
         arow.addWidget(b)
+        rb = tip(QtWidgets.QPushButton("Repair …"), "repair")
+        rb.setObjectName("chip")
+        rb.setCursor(Qt.CursorShape.PointingHandCursor)
+        rb.clicked.connect(self._repair)
+        arow.addWidget(rb)
         lay.addLayout(arow)
         lay.addSpacing(6)
         head = QtWidgets.QHBoxLayout()
@@ -3990,6 +4929,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.accent = self.settings.value("accent", DEFAULT_ACCENT) or DEFAULT_ACCENT
         self.c = theme_colors(self.theme, self.accent, self.custom)
         self.app_update = None          # info of a newer app version on GitHub
+        self.fmt = dict(DEFAULT_FORMAT)  # output format (Format card / Advanced tab)
         self._app_threads = []
 
         self._poster_timer = QtCore.QTimer(self)
@@ -4332,29 +5272,25 @@ class MainWindow(QtWidgets.QMainWindow):
         opts.addWidget(p)
 
         p, lay = card()
-        lay.addWidget(section("Format"))
-        grid = QtWidgets.QGridLayout()
-        grid.setHorizontalSpacing(10)
-        grid.setVerticalSpacing(8)
-        self.cmb_video = tip(QtWidgets.QComboBox(), "video")
-        for key, text in VIDEO_MODES:
-            self.cmb_video.addItem(text, key)
-        self.cmb_sr = tip(QtWidgets.QComboBox(), "sr")
-        self.cmb_sr.addItem("48 kHz", 48000)
-        self.cmb_sr.addItem("44.1 kHz", 44100)
-        self.cmb_ch = tip(QtWidgets.QComboBox(), "ch")
-        self.cmb_ch.addItem("Stereo", 2)
-        self.cmb_ch.addItem("Mono", 1)
-        self.cmb_ch.addItem("Original", 0)
-        grid.addWidget(label("Video", "field"), 0, 0)
-        grid.addWidget(self.cmb_video, 0, 1)
-        grid.addWidget(label("Audio", "field"), 1, 0)
-        ab = QtWidgets.QHBoxLayout()
-        ab.addWidget(self.cmb_sr)
-        ab.addWidget(self.cmb_ch)
-        grid.addLayout(ab, 1, 1)
-        grid.setColumnStretch(1, 1)
-        lay.addLayout(grid)
+        fh = QtWidgets.QHBoxLayout()
+        fh.addWidget(section("Format"))
+        fh.addStretch(1)
+        self.btn_adv_link = tip(QtWidgets.QPushButton("Advanced  ›"), "Advanced",
+                                "All video and audio settings: container, codec, quality, size, frame rate, "
+                                "keyframes, audio codec, loudness, chapters …")
+        self.btn_adv_link.setObjectName("link")
+        self.btn_adv_link.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_adv_link.clicked.connect(lambda: self.seg_side.set_value("adv", animate=True, emit=True))
+        fh.addWidget(self.btn_adv_link)
+        lay.addLayout(fh)
+        self.cmb_preset = tip(QtWidgets.QComboBox(), "preset")
+        for key, text, _ in FORMAT_PRESETS:
+            self.cmb_preset.addItem(text, key)
+        self.cmb_preset.addItem("Custom (Advanced tab)", CUSTOM_PRESET)
+        lay.addWidget(self.cmb_preset)
+        self.lbl_fmt = label("", "hint")
+        self.lbl_fmt.setWordWrap(True)
+        lay.addWidget(self.lbl_fmt)
         opts.addWidget(p)
 
         p, lay = card()
@@ -4377,22 +5313,39 @@ class MainWindow(QtWidgets.QMainWindow):
         self.lbl_preview = label("", "hint")
         self.lbl_preview.setWordWrap(True)
         lay.addWidget(self.lbl_preview)
-        self.cb_skip = tip(QtWidgets.QCheckBox("Skip existing MOVs"), "skip")
+        self.cb_skip = tip(QtWidgets.QCheckBox("Skip files that already exist"), "skip")
         self.cb_keep = tip(QtWidgets.QCheckBox("Keep stems as WAV (_stems)"), "keep")
         lay.addWidget(self.cb_skip)
         lay.addWidget(self.cb_keep)
         opts.addWidget(p)
         opts.addStretch(1)
 
-        scroll = QtWidgets.QScrollArea()
-        scroll.setObjectName("side")
-        scroll.setWidgetResizable(True)
-        scroll.setWidget(opts_widget)
-        scroll.setFixedWidth(384)
-        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        def side_scroll(w):
+            sc = QtWidgets.QScrollArea()
+            sc.setObjectName("side")
+            sc.setWidgetResizable(True)
+            sc.setWidget(w)
+            sc.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+            return sc
+
+        self.side_stack = QtWidgets.QStackedWidget()
+        self.side_stack.addWidget(side_scroll(opts_widget))
+        self.adv_widget = self._build_advanced()
+        self.side_stack.addWidget(side_scroll(self.adv_widget))
+        self.seg_side = Segmented([("basic", "Basic"), ("adv", "Advanced")])
+        self.seg_side.set_tips({"basic": ("Basic", "Audio, format preset and output folder."),
+                                "adv": ("Advanced", "Every video and audio setting of the export.")})
+        self.seg_side.changed.connect(lambda k: self.side_stack.setCurrentIndex(1 if k == "adv" else 0))
+        side_w = QtWidgets.QWidget()
+        side_w.setFixedWidth(384)
+        sv = QtWidgets.QVBoxLayout(side_w)
+        sv.setContentsMargins(0, 0, 0, 0)
+        sv.setSpacing(10)
+        sv.addWidget(self.seg_side)
+        sv.addWidget(self.side_stack, 1)
         right = QtWidgets.QVBoxLayout()
         right.setSpacing(10)
-        right.addWidget(scroll, 1)
+        right.addWidget(side_w, 1)
         self.btn_cancel = tip(QtWidgets.QPushButton("Cancel"), "cancel")
         self.btn_cancel.setObjectName("secondary")
         self.btn_cancel.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -4461,6 +5414,228 @@ class MainWindow(QtWidgets.QMainWindow):
         self.ed_pattern.textChanged.connect(self._refresh_names)
         self.ed_out.textChanged.connect(self._update_buttons)
         self.cmb_lang.currentTextChanged.connect(self._apply_lang_pref)
+        self.cmb_preset.currentIndexChanged.connect(self._preset_changed)
+
+    # ------------------------------------------------------------------ advanced tab
+    def _build_advanced(self):
+        w = QtWidgets.QWidget()
+        v = QtWidgets.QVBoxLayout(w)
+        v.setContentsMargins(0, 0, 6, 0)
+        v.setSpacing(12)
+
+        def combo(items, key):
+            c = tip(QtWidgets.QComboBox(), key)
+            for data, text in items:
+                c.addItem(text, data)
+            c.currentIndexChanged.connect(self._fmt_changed)
+            return c
+
+        def grid_card(title):
+            p, lay = card()
+            lay.addWidget(section(title))
+            g = QtWidgets.QGridLayout()
+            g.setHorizontalSpacing(10)
+            g.setVerticalSpacing(8)
+            g.setColumnStretch(1, 1)
+            lay.addLayout(g)
+            v.addWidget(p)
+            return lay, g
+
+        def row(g, text, widget):
+            r = g.rowCount()
+            lb = label(text, "field")
+            lb.setMinimumWidth(84)
+            g.addWidget(lb, r, 0)
+            g.addWidget(widget, r, 1)
+            return lb
+
+        # video
+        lay, g = grid_card("Video")
+        self.cmb_container = combo(CONTAINERS, "container")
+        self.cmb_vcodec = combo(VCODECS, "vcodec")
+        self.cmb_encoder = combo([("cpu", "CPU (x264 / x265)"), ("nvenc", "NVIDIA GPU (NVENC)")], "encoder")
+        row(g, "Container", self.cmb_container)
+        row(g, "Codec", self.cmb_vcodec)
+        self.lbl_encoder = row(g, "Encoder", self.cmb_encoder)
+        qw = QtWidgets.QWidget()
+        qh = QtWidgets.QHBoxLayout(qw)
+        qh.setContentsMargins(0, 0, 0, 0)
+        qh.setSpacing(6)
+        self.cmb_qmode = combo([("crf", "Quality"), ("bitrate", "Bitrate")], "qmode")
+        self.sp_crf = tip(QtWidgets.QSpinBox(), "crf")
+        self.sp_crf.setRange(0, 51)
+        self.sp_br = tip(QtWidgets.QDoubleSpinBox(), "bitrate")
+        self.sp_br.setRange(0.5, 400)
+        self.sp_br.setDecimals(1)
+        self.sp_br.setSuffix(" Mbit/s")
+        for sp in (self.sp_crf, self.sp_br):
+            sp.setButtonSymbols(QtWidgets.QAbstractSpinBox.ButtonSymbols.NoButtons)
+            sp.setKeyboardTracking(False)
+            sp.valueChanged.connect(self._fmt_changed)
+        qh.addWidget(self.cmb_qmode)
+        qh.addWidget(self.sp_crf, 1)
+        qh.addWidget(self.sp_br, 1)
+        self.lbl_quality = row(g, "Quality", qw)
+        self.qw = qw
+        self.cmb_speed = combo(SPEEDS, "speed")
+        self.lbl_speed = row(g, "Speed", self.cmb_speed)
+        self.cmb_depth = combo([(8, "8-bit"), (10, "10-bit")], "depth")
+        self.lbl_depth = row(g, "Bit depth", self.cmb_depth)
+        self.cmb_height = combo(HEIGHTS, "height")
+        self.lbl_height = row(g, "Size", self.cmb_height)
+        self.cmb_fps = combo(FPS_LIST, "fps")
+        self.lbl_fps = row(g, "Frame rate", self.cmb_fps)
+        self.cmb_keyframes = combo(KEYFRAMES, "keyframes")
+        self.lbl_keyframes = row(g, "Keyframes", self.cmb_keyframes)
+        self.cb_deint = tip(QtWidgets.QCheckBox("Deinterlace interlaced sources"), "deint")
+        self.cb_deint.toggled.connect(self._fmt_changed)
+        lay.addWidget(self.cb_deint)
+        self.lbl_vnote = label("", "hint")
+        self.lbl_vnote.setWordWrap(True)
+        lay.addWidget(self.lbl_vnote)
+
+        # audio
+        lay, g = grid_card("Audio")
+        self.cmb_acodec = combo(ACODECS, "acodec")
+        row(g, "Codec", self.cmb_acodec)
+        self.cmb_abitrate = combo([(b, f"{b} kbps") for b in ABITRATES], "abitrate")
+        self.lbl_abitrate = row(g, "Bitrate", self.cmb_abitrate)
+        self.cmb_sr = combo([(48000, "48 kHz"), (44100, "44.1 kHz"), (0, "Original")], "sr")
+        row(g, "Sample rate", self.cmb_sr)
+        self.cmb_ch = combo([(2, "Stereo"), (1, "Mono"), (0, "Original")], "ch")
+        row(g, "Channels", self.cmb_ch)
+        self.cmb_loud = combo(LOUDNESS, "loudness")
+        row(g, "Loudness", self.cmb_loud)
+
+        # extras
+        p, lay = card()
+        lay.addWidget(section("Extras"))
+        self.cb_chapters = tip(QtWidgets.QCheckBox("Keep chapters"), "chapters")
+        self.cb_subs = tip(QtWidgets.QCheckBox("Keep subtitles (MKV)"), "subs")
+        self.cb_wav = tip(QtWidgets.QCheckBox("Also save the audio as WAV"), "wav")
+        for cb in (self.cb_chapters, self.cb_subs, self.cb_wav):
+            cb.toggled.connect(self._fmt_changed)
+            lay.addWidget(cb)
+        rr = QtWidgets.QHBoxLayout()
+        b = tip(QtWidgets.QPushButton("Back to “Editing” default"), "Reset",
+                "MOV, picture copied 1:1, PCM audio, 48 kHz stereo.")
+        b.setObjectName("link")
+        b.setCursor(Qt.CursorShape.PointingHandCursor)
+        b.clicked.connect(lambda: self._set_format(preset_format("edit")))
+        rr.addWidget(b)
+        rr.addStretch(1)
+        lay.addLayout(rr)
+        v.addWidget(p)
+        v.addStretch(1)
+        self._fmt_busy = False
+        return w
+
+    def _set_format(self, f, save=True):
+        """Puts a format into the Advanced widgets + the preset box."""
+        f = normalize_format(f)
+        self.fmt = f
+        self._fmt_busy = True
+        try:
+            for c, val in ((self.cmb_container, f["container"]), (self.cmb_vcodec, f["vcodec"]),
+                           (self.cmb_encoder, f["encoder"]), (self.cmb_qmode, f["qmode"]),
+                           (self.cmb_speed, f["speed"]), (self.cmb_depth, f["depth"]),
+                           (self.cmb_height, f["height"]), (self.cmb_fps, f["fps"]),
+                           (self.cmb_keyframes, f["keyframes"]), (self.cmb_acodec, f["acodec"]),
+                           (self.cmb_abitrate, f["abitrate"]), (self.cmb_sr, f["samplerate"]),
+                           (self.cmb_ch, f["channels"]), (self.cmb_loud, f["loudness"])):
+                self._set_combo_data(c, val)
+            self.sp_crf.setValue(f["crf"])
+            self.sp_br.setValue(f["bitrate"])
+            self.cb_deint.setChecked(f["deint"] == "auto")
+            self.cb_chapters.setChecked(f["chapters"])
+            self.cb_subs.setChecked(f["subs"])
+            self.cb_wav.setChecked(f["wav"])
+            self._set_combo_data(self.cmb_preset, match_preset(f))
+        finally:
+            self._fmt_busy = False
+        self._fmt_ui()
+        self.lbl_fmt.setText(PRESET_HELP.get(match_preset(f), "") + "<br><span style='color:"
+                             f"{self.c['text']}'>{_esc(format_summary(f))}</span>")
+        if save:
+            self.settings.setValue("format", json.dumps(f))
+        self._refresh_names()
+
+    def _fmt_from_widgets(self):
+        d = lambda c: c.currentData()   # noqa: E731
+        return {"container": d(self.cmb_container), "vcodec": d(self.cmb_vcodec), "encoder": d(self.cmb_encoder),
+                "qmode": d(self.cmb_qmode), "crf": self.sp_crf.value(), "bitrate": self.sp_br.value(),
+                "speed": d(self.cmb_speed), "depth": d(self.cmb_depth), "height": d(self.cmb_height),
+                "fps": d(self.cmb_fps), "keyframes": d(self.cmb_keyframes),
+                "deint": "auto" if self.cb_deint.isChecked() else "off", "acodec": d(self.cmb_acodec),
+                "abitrate": d(self.cmb_abitrate), "samplerate": d(self.cmb_sr), "channels": d(self.cmb_ch),
+                "loudness": d(self.cmb_loud), "chapters": self.cb_chapters.isChecked(),
+                "subs": self.cb_subs.isChecked(), "wav": self.cb_wav.isChecked()}
+
+    def _fmt_changed(self, *_):
+        if getattr(self, "_fmt_busy", True):
+            return
+        self._set_format(self._fmt_from_widgets())
+
+    def _preset_changed(self, _i=None):
+        if getattr(self, "_fmt_busy", True):
+            return
+        key = self.cmb_preset.currentData()
+        if key == CUSTOM_PRESET:
+            self.seg_side.set_value("adv", animate=True, emit=True)
+            self._set_combo_data(self.cmb_preset, match_preset(self.fmt))
+            return
+        self._set_format(preset_format(key))
+
+    def _fmt_ui(self):
+        """Enables what fits the container / codec, shows what matters."""
+        f = self.fmt
+        cont = f["container"]
+        for c, allowed in ((self.cmb_vcodec, CONTAINER_V[cont]), (self.cmb_acodec, CONTAINER_A[cont])):
+            m = c.model()
+            for i in range(c.count()):
+                it = m.item(i)
+                if it is not None:
+                    it.setEnabled(c.itemData(i) in allowed)
+        nv_ok = bool(FFMPEG) and (has_encoder("h264_nvenc") or has_encoder("hevc_nvenc"))
+        m = self.cmb_encoder.model()
+        if m.item(1) is not None:
+            m.item(1).setEnabled(nv_ok)
+        x26x = f["vcodec"] in ("h264", "hevc")
+        enc = is_reencode(f)
+        for lb, wd in ((self.lbl_encoder, self.cmb_encoder), (self.lbl_quality, self.qw),
+                       (self.lbl_speed, self.cmb_speed), (self.lbl_depth, self.cmb_depth),
+                       (self.lbl_keyframes, self.cmb_keyframes)):
+            lb.setVisible(x26x)
+            wd.setVisible(x26x)
+        for lb, wd in ((self.lbl_height, self.cmb_height), (self.lbl_fps, self.cmb_fps)):
+            lb.setEnabled(enc)
+            wd.setEnabled(enc)
+        self.cb_deint.setEnabled(enc)
+        self.sp_crf.setVisible(f["qmode"] == "crf")
+        self.sp_br.setVisible(f["qmode"] != "crf")
+        m = self.cmb_depth.model()
+        if m.item(1) is not None:
+            m.item(1).setEnabled(not (f["vcodec"] == "h264" and f["encoder"] == "nvenc"))
+        aq = f["acodec"] in ("aac", "opus")
+        self.lbl_abitrate.setVisible(aq)
+        self.cmb_abitrate.setVisible(aq)
+        self.cb_subs.setEnabled(cont == "mkv")
+        notes = []
+        if f["vcodec"] == "copy":
+            notes.append("Copy keeps the picture exactly as it is – size, frame rate and keyframes can't change. "
+                         + ("Sources that can't go into this container are re-encoded." if cont != "mkv" else ""))
+        if f["vcodec"].startswith(("prores", "dnxhr")):
+            notes.append("Every frame is a keyframe – best for editing, big files. AMVerge: use its AI scene "
+                         "detection with these files, not keyframe detection.")
+        if x26x and f["qmode"] == "crf":
+            notes.append(f"Quality {f['crf']}: lower = better and bigger (16–18 ≈ visually lossless, 20–23 small).")
+        if f["keyframes"] == "scene" and x26x:
+            notes.append("A keyframe at every scene cut (at most 10 s apart) – AMVerge's keyframe detection then "
+                         "cuts exactly at the scenes.")
+        if f["acodec"] == "pcm24" and cont == "mov":
+            notes.append("24-bit PCM in MOV: some Premiere versions refuse it – 16-bit is the safe choice.")
+        self.lbl_vnote.setText("  ".join(notes))
+        self.lbl_vnote.setVisible(bool(notes))
 
     # ------------------------------------------------------------------ theme / settings
     def apply_theme(self, theme, accent, save=True, custom=None):
@@ -4489,6 +5664,8 @@ class MainWindow(QtWidgets.QMainWindow):
             if st:
                 self._set_status(it, it.text(self.C_STATUS), st)
         self._refresh_names()
+        if hasattr(self, "lbl_fmt"):
+            self._set_format(self.fmt, save=False)
         self.tree.viewport().update()
         if save:
             self.settings.setValue("theme", theme)
@@ -4520,9 +5697,21 @@ class MainWindow(QtWidgets.QMainWindow):
         self.seg_tracks.set_value("sep" if s.value("separate", "false") == "true" else "mix")
         self.cb_hq.setChecked(s.value("hq", "false") == "true")
         self.cmb_lang.setCurrentText(s.value("lang", "jpn"))
-        self._set_combo_data(self.cmb_video, s.value("video", "copy"))
-        self._set_combo_data(self.cmb_sr, int(s.value("samplerate", 48000)))
-        self._set_combo_data(self.cmb_ch, int(s.value("channels", 2)))
+        fmt = None
+        try:
+            fmt = json.loads(s.value("format", "") or "null")
+        except (TypeError, ValueError):
+            fmt = None
+        if not isinstance(fmt, dict):     # MOV Maker: video mode + sample rate + channels
+            old_v = s.value("video", "copy")
+            fmt = dict(DEFAULT_FORMAT, vcodec=old_v if old_v in dict(VCODECS) else "copy")
+            try:
+                fmt["samplerate"] = int(s.value("samplerate", 48000))
+                fmt["channels"] = int(s.value("channels", 2))
+            except (TypeError, ValueError):
+                pass
+        self._set_format(fmt, save=False)
+        self.seg_side.set_value("adv" if s.value("side_tab", "basic") == "adv" else "basic", emit=True)
         self.ed_out.setText(s.value("out_dir", ""))
         self.ed_pattern.setText(s.value("pattern", "{name}_{stems}"))
         self.cb_skip.setChecked(s.value("skip", "true") == "true")
@@ -4540,9 +5729,8 @@ class MainWindow(QtWidgets.QMainWindow):
         s.setValue("separate", "true" if self._sep() else "false")
         s.setValue("hq", "true" if self.cb_hq.isChecked() else "false")
         s.setValue("lang", self.cmb_lang.currentText().strip())
-        s.setValue("video", self.cmb_video.currentData())
-        s.setValue("samplerate", self.cmb_sr.currentData())
-        s.setValue("channels", self.cmb_ch.currentData())
+        s.setValue("format", json.dumps(self.fmt))
+        s.setValue("side_tab", self.seg_side.value())
         s.setValue("out_dir", self.ed_out.text().strip())
         s.setValue("pattern", self.ed_pattern.text())
         s.setValue("skip", "true" if self.cb_skip.isChecked() else "false")
@@ -4769,9 +5957,7 @@ class MainWindow(QtWidgets.QMainWindow):
             "stems": self._selected_stems(),
             "separate_tracks": self._sep(),
             "hq": self.cb_hq.isChecked(),
-            "video": self.cmb_video.currentData(),
-            "samplerate": int(self.cmb_sr.currentData()),
-            "channels": int(self.cmb_ch.currentData()),
+            "fmt": dict(self.fmt),
             "out_dir": self.ed_out.text().strip(),
             "skip_existing": self.cb_skip.isChecked(),
             "keep_stems": self.cb_keep.isChecked(),
@@ -5048,11 +6234,12 @@ class MainWindow(QtWidgets.QMainWindow):
         if col != self.C_OUT or self._names_busy:
             return
         text = it.text(self.C_OUT).strip()
-        if text.lower().endswith(".mov"):
+        if re.search(r"\.(mov|mp4|mkv)$", text, re.I):
             text = text[:-4]
         auto = it.data(self.C_OUT, Qt.ItemDataRole.ToolTipRole)
-        it.setData(self.C_OUT, Qt.ItemDataRole.UserRole, safe_filename(text) + ".mov" if text and
-                   (safe_filename(text) + ".mov") != auto else None)
+        ext = "." + self.fmt["container"]
+        it.setData(self.C_OUT, Qt.ItemDataRole.UserRole, safe_filename(text) if text and
+                   (safe_filename(text) + ext) != auto else None)
         self._refresh_names()
 
     def _refresh_names(self, *_):
@@ -5070,9 +6257,12 @@ class MainWindow(QtWidgets.QMainWindow):
             if chips is not None and chips.buttons and not chips.all_selected():
                 ch = ch_tag(chips.names, chips.selected())
                 row_tag = f"{tag}_{ch}"
-            auto = make_out_name(pattern, src["stem"] if src else "output", i + 1, row_tag, ch)
+            ext = self.fmt["container"]
+            auto = make_out_name(pattern, src["stem"] if src else "output", i + 1, row_tag, ch, ext)
             custom = it.data(self.C_OUT, Qt.ItemDataRole.UserRole)
-            name = custom or auto
+            if custom and re.search(r"\.(mov|mp4|mkv)$", custom, re.I):    # renamed in an older version
+                custom = custom[:-4]
+            name = f"{custom}.{ext}" if custom else auto
             it.setText(self.C_OUT, name)
             it.setData(self.C_OUT, Qt.ItemDataRole.ToolTipRole, auto)
             f = it.font(self.C_OUT)
@@ -5087,7 +6277,7 @@ class MainWindow(QtWidgets.QMainWindow):
         if first:
             self.lbl_preview.setText(f"First file: <span style='color:{acc}'>{_esc(first)}</span>")
         else:
-            example = make_out_name(pattern, "Show.S01E01.1080p", 1, tag)
+            example = make_out_name(pattern, "Show.S01E01.1080p", 1, tag, ext=self.fmt["container"])
             self.lbl_preview.setText(f"Example: <span style='color:{acc}'>{_esc(example)}</span>")
 
     def _update_buttons(self, *_):
@@ -5101,8 +6291,8 @@ class MainWindow(QtWidgets.QMainWindow):
         self.lbl_count.setVisible(bool(n))
         ai = self.cb_ai.isChecked()
         for w in (self.btn_add_files, self.btn_add_folder, self.btn_add_bd, self.btn_clear, self.ed_out,
-                  self.btn_out, self.ed_pattern, self.cmb_lang, self.cmb_video, self.cmb_sr,
-                  self.cmb_ch, self.cb_skip, self.cb_ai):
+                  self.btn_out, self.ed_pattern, self.cmb_lang, self.cmb_preset, self.adv_widget,
+                  self.cb_skip, self.cb_ai):
             w.setEnabled(not running)
         for w in (self.seg_tracks, self.cb_keep, *self.cb_stems.values(), *self.stem_chip_btns):
             w.setEnabled(not running and ai)
@@ -5191,7 +6381,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.pb_file.setValue(0)
         self.pb_total.setValue(0)
         self.log("─" * 60)
-        self.log(f"Start · {len(jobs)} file(s) · {self._stems_tag()} · {self.cmb_video.currentText()} → {opts['out_dir']}")
+        self.log(f"Start · {len(jobs)} file(s) · {self._stems_tag()} · {format_summary(self.fmt)} → {opts['out_dir']}")
         self._t_start = time.monotonic()
         self.worker = Worker(jobs, opts, self.separator, self)
         self.worker.sig_log.connect(self.log)

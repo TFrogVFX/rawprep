@@ -178,6 +178,12 @@ QLineEdit:focus {{ border-color: {c['accent']}; }}
 QLineEdit:disabled {{ color: {c['muted']}; }}
 QLineEdit#mono {{ font-family: {mono}; font-size: 12px; }}
 QComboBox {{ background: {c['field']}; border: 1px solid {c['border']}; border-radius: 9px; padding: 6px 10px; }}
+QAbstractSpinBox {{ background: {c['field']}; border: 1px solid {c['border']}; border-radius: 9px; padding: 6px 10px;
+    selection-background-color: {c['accent']}; selection-color: {c['on_accent']}; }}
+QAbstractSpinBox:hover {{ border-color: {c['border_hi']}; }}
+QAbstractSpinBox:focus {{ border-color: {c['accent']}; }}
+QAbstractSpinBox:disabled {{ color: {c['muted']}; }}
+QComboBox QAbstractItemView::item:disabled {{ color: {c['border_hi']}; }}
 QComboBox:hover {{ border-color: {c['border_hi']}; }}
 QComboBox:focus, QComboBox:on {{ border-color: {c['accent']}; }}
 QComboBox:disabled {{ color: {c['muted']}; }}

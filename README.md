@@ -2,7 +2,7 @@
 
 # RawPrep (by tfrog)
 
-Windows app that turns your raws – videos and Blu-ray folders – into edit-ready MOV files for Premiere and After Effects, with exactly the audio you need: some channels of a track (e.g. only the center channel of a 5.1 track), or dialogue / effects / music separated by AI.
+Windows app that turns your raws – videos and Blu-ray folders – into edit-ready files for Premiere, After Effects or AMVerge, with exactly the audio you need: some channels of a track (e.g. only the center channel of a 5.1 track), or dialogue / effects / music separated by AI.
 
 *Formerly MOV Maker / StemMOV – installing RawPrep takes over an existing install (Python environment, AI models and settings stay).*
 
@@ -10,7 +10,8 @@ Windows app that turns your raws – videos and Blu-ray folders – into edit-re
 - Per row: pick the audio track and click channels off / on, rename the output with a double-click
 - AI separation (MVSEP CDX23 / Demucs 4): dialogue, effects, music – as one track or as separate tracks, standard or high quality (3 models)
 - Preview before you export: timeline of thumbnails, short clips of the channels or the AI result, A/B against the original while it plays, solo single channels
-- Video: copy 1:1 (no re-encode) or ProRes 422 LT / 422 / HQ, 48 / 44.1 kHz, stereo / mono / original channels
+- Format presets: **Editing** (MOV, picture copied 1:1 or ProRes), **Small** (MP4 H.264), **Smaller** (MP4 H.265), **AMVerge** (MP4 H.264 with a keyframe at every scene cut)
+- **Advanced** tab: MOV / MP4 / MKV, copy, H.264, H.265, ProRes, DNxHR, CPU or NVIDIA encoder, quality / bitrate, size, frame rate, keyframes, 8 / 10-bit, PCM / AAC / FLAC / ALAC / Opus, sample rate, channels, loudness (LUFS), chapters, subtitles, extra WAV
 - Themes, accent colors and your own colors (shareable as a short text), hover help
 
 ## Install
@@ -29,12 +30,17 @@ The first setup installs Python 3.12, FFmpeg, PyTorch (the build that fits your 
 
 **Requirements:** Windows 10 / 11 with winget ("App Installer" from the Microsoft Store). An NVIDIA graphics card is strongly recommended for the AI (RTX 20xx or newer is best, GTX 9xx / 10xx work too) – without one the AI runs on the CPU, much slower.
 
+## AMVerge
+
+[AMVerge](https://github.com/AMVerge-team/AMVerge) splits videos into scenes. Its fast *keyframe detection* can only cut where the file has keyframes – Blu-ray video has one about every second, ProRes on every frame, so the cuts don't match the scenes. The **AMVerge** preset finds the scene cuts and puts a keyframe on each one (H.264, MP4), so keyframe detection in AMVerge cuts exactly at the scenes. With ProRes / DNxHR files use AMVerge's AI scene detection instead.
+
 ## Updates
 
 **Update app** (bottom right in the app) loads the newest version from this repository and restarts – it lights up when there is one. **Settings → Updates** updates PyTorch, Demucs, FFmpeg and the AI models.
 
 ## Troubleshooting
 
+- **Settings → General → Repair …** checks the app file (against GitHub), the Python packages, the graphics card, FFmpeg, the AI models, shortcuts and settings, fixes what it can and cleans up leftovers. *Run full setup …* there loads the newest setup from GitHub and runs it (PyTorch for your graphics card, packages, FFmpeg, shortcuts).
 - Error details: *Details* at the bottom, or `%LOCALAPPDATA%\tfrog_rawprep\rawprep.log`
 - "No CUDA GPU found": update your NVIDIA driver, then run `RawPrep.exe /repair`
 - Uninstall: Windows Settings → Apps → *RawPrep* (your videos and MOV files are not touched)

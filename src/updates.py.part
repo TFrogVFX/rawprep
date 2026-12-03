@@ -364,3 +364,348 @@ class AppUpdateThread(QtCore.QThread):
             elif "urlopen error" in msg or "timed out" in msg:
                 msg = "no connection to GitHub – are you online?"
             self.failed.emit(msg)
+
+
+# ----------------------------------------------------------------------------
+# Repair (Settings -> Repair): checks everything the app needs, fixes what it can in place
+# ----------------------------------------------------------------------------
+
+REPAIR_CHECKS = [("app", "App file"), ("packages", "Python packages"), ("gpu", "Graphics card"),
+                 ("ffmpeg", "FFmpeg"), ("models", "AI models"), ("start", "Shortcuts + launcher"),
+                 ("settings", "Settings"), ("leftovers", "Leftovers")]
+
+
+def _dir_size(p):
+    try:
+        return sum(f.stat().st_size for f in Path(p).rglob("*") if f.is_file())
+    except OSError:
+        return 0
+
+
+def _run_quiet(args, timeout=180):
+    return subprocess.run([str(a) for a in args], capture_output=True, text=True, encoding="utf-8",
+                          errors="replace", creationflags=CREATE_NO_WINDOW, timeout=timeout)
+
+
+def _write_launcher(pyw, script):
+    """launcher.txt for RawPrep.exe (UTF-16LE, no BOM): line 1 pythonw.exe, line 2 the app file."""
+    (APP_DIR / "launcher.txt").write_bytes(f"{pyw}\r\n{script}\r\n".encode("utf-16-le"))
+
+
+def _make_shortcuts(pyw, script, icon):
+    q = lambda x: str(x).replace("'", "''")   # noqa: E731 - PowerShell single quotes
+    pyw, script, icon, app_dir = q(pyw), q(script), q(icon), q(APP_DIR)
+    ps = (
+        "$ws = New-Object -ComObject WScript.Shell; "
+        "foreach ($d in @([Environment]::GetFolderPath('Desktop'), [Environment]::GetFolderPath('Programs'))) { "
+        f"$l = $ws.CreateShortcut((Join-Path $d '{APP_NAME}.lnk')); $l.TargetPath = '{pyw}'; "
+        f"$l.Arguments = '\"{script}\"'; $l.WorkingDirectory = '{app_dir}'; "
+        f"$l.IconLocation = '{icon},0'; $l.Description = 'Raws to edit-ready MOVs'; $l.Save() }}")
+    r = _run_quiet(["powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", ps], 60)
+    return r.returncode == 0
+
+
+class RepairThread(QtCore.QThread):
+    item = Signal(str, str, str)        # check key, state (run / ok / fixed / warn / err), text
+    done = Signal(object)               # {"restart": bool, "setup": bool, "fixed": int, "problems": int}
+
+    def __init__(self, session_dir=None, out_dir="", parent=None):
+        super().__init__(parent)
+        self.session_dir = Path(session_dir) if session_dir else None
+        self.out_dir = out_dir
+        self.res = {"restart": False, "setup": False, "fixed": 0, "problems": 0}
+
+    def say(self, key, state, text):
+        if state in ("fixed",):
+            self.res["fixed"] += 1
+        if state in ("warn", "err"):
+            self.res["problems"] += 1
+        self.item.emit(key, state, text)
+
+    def run(self):
+        for key, _ in REPAIR_CHECKS:
+            self.item.emit(key, "run", "checking …")
+            try:
+                getattr(self, "_" + key)()
+            except Exception as e:
+                self.say(key, "warn", f"check failed: {str(e).splitlines()[0][:160] if str(e) else e}")
+                write_log_file(f"Repair {key}:\n{traceback.format_exc()}")
+        self.done.emit(self.res)
+
+    # -- the checks
+    def _app(self):
+        import hashlib
+        script = Path(__file__).resolve()
+        data = script.read_bytes()
+        try:
+            compile(data.decode("utf-8"), script.name, "exec")
+        except (SyntaxError, UnicodeDecodeError):
+            pass   # can't really happen while it runs - the GitHub copy below fixes it anyway
+        try:
+            info = check_app_update()
+        except Exception:
+            self.say("app", "warn", f"{APP_VERSION} – could not reach GitHub to compare (offline?)")
+            return
+        if info.get("newer"):
+            self.say("app", "warn", f"{APP_VERSION} is fine – version {info.get('version')} is available "
+                                    "(Update app, bottom right)")
+            return
+        if info.get("version") == APP_VERSION and info.get("sha256") \
+                and hashlib.sha256(data).hexdigest() != info["sha256"]:
+            install_app_update(info, script)
+            self.res["restart"] = True
+            self.say("app", "fixed", f"{APP_VERSION} was changed or damaged – loaded again from GitHub "
+                                     "(restart RawPrep)")
+            return
+        if not (APP_DIR / "icon.ico").is_file():
+            try:
+                (APP_DIR / "icon.ico").write_bytes(fetch_bytes(info.get("base", UPDATE_BASE) + "icon.ico", timeout=30))
+                self.say("app", "fixed", f"{APP_VERSION} OK – icon restored")
+                return
+            except Exception:
+                pass
+        self.say("app", "ok", f"{APP_VERSION} – same as on GitHub")
+
+    def _packages(self):
+        py = _console_python()
+        mods = [("numpy", "numpy"), ("soundfile", "soundfile"), ("demucs", "demucs.apply"), ("torch", "torch")]
+        bad = []
+        for pkg, mod in mods:
+            r = _run_quiet([py, "-c", f"import {mod}"], 240)
+            if r.returncode != 0:
+                bad.append(pkg)
+        if not bad:
+            vers = ", ".join(f"{p} {installed_version(p) or '?'}" for p in ("torch", "demucs"))
+            self.say("packages", "ok", vers)
+            return
+        if "torch" in bad:
+            self.res["setup"] = True
+            self.say("packages", "err", "PyTorch missing or broken – needs “Run full setup”")
+            return
+        args = [py, "-m", "pip", "install", "-q", "--disable-pip-version-check", "--force-reinstall", *bad]
+        cons = APP_DIR / "constraints.txt"
+        if cons.is_file():
+            args += ["-c", cons]
+        variant = torch_variant()
+        if variant != "cpu":
+            args += ["--extra-index-url", TORCH_INDEX + variant]
+        r = _run_quiet(args, 900)
+        if r.returncode == 0:
+            self.say("packages", "fixed", "reinstalled: " + ", ".join(bad))
+        else:
+            self.res["setup"] = True
+            self.say("packages", "err", "could not reinstall " + ", ".join(bad) + " – needs “Run full setup”")
+
+    def _gpu(self):
+        py = _console_python()
+        r = _run_quiet([py, "-c", "import torch; ok = torch.cuda.is_available(); "
+                                  "print(torch.__version__, ok, torch.cuda.get_device_name(0) if ok else '')"], 240)
+        if r.returncode != 0:
+            self.say("gpu", "warn", "unknown (PyTorch not usable)")
+            return
+        parts = (r.stdout.strip().splitlines() or [""])[-1].split(" ", 2)
+        ver = parts[0] if parts else "?"
+        ok = len(parts) > 1 and parts[1] == "True"
+        name = parts[2] if len(parts) > 2 else ""
+        smi = shutil.which("nvidia-smi")
+        if ok:
+            self.say("gpu", "ok", f"{name} · torch {ver}")
+        elif "+cu" in ver:
+            self.say("gpu", "warn", "GPU build, but the card doesn't answer – update the NVIDIA driver")
+        elif smi:
+            self.res["setup"] = True
+            self.say("gpu", "warn", "NVIDIA card, but CPU build of PyTorch – “Run full setup” (AI much faster)")
+        else:
+            self.say("gpu", "ok", "no NVIDIA card – the AI runs on the CPU (slower)")
+
+    def _ffmpeg(self):
+        global FFMPEG, FFPROBE, FFPLAY, _ENCODERS
+        refresh_path()
+        FFMPEG, FFPROBE, FFPLAY = find_tool("ffmpeg"), find_tool("ffprobe"), find_tool("ffplay")
+        _ENCODERS = None
+        v = ffmpeg_version() if FFMPEG else None
+        if FFMPEG and FFPROBE and v:
+            extra = " · NVIDIA encoder" if has_encoder("h264_nvenc") else ""
+            self.say("ffmpeg", "ok", f"{v}{extra}")
+        else:
+            self.res["setup"] = True
+            self.say("ffmpeg", "err", "FFmpeg / FFprobe not found – needs “Run full setup”")
+
+    def _models(self):
+        sizes = None
+        try:
+            rel = model_release()
+            if rel.get("tag") == MODEL_TAG:
+                sizes = rel.get("assets")
+        except Exception:
+            pass
+        state = model_state(sizes)
+        fix = [n for n, st, _, _ in state if st == "damaged" or (st == "missing" and n in MODELS_FAST)]
+        if fix:
+            MODEL_DIR.mkdir(parents=True, exist_ok=True)
+            for n in fix:
+                self.item.emit("models", "run", f"downloading {n} …")
+                (MODEL_DIR / n).unlink(missing_ok=True)
+                download_file(MODEL_URL + n, MODEL_DIR / n)
+            self.say("models", "fixed", f"downloaded again: {len(fix)} file(s)")
+            return
+        have = sum(1 for _, st, _, _ in state if st == "ok")
+        hq = "all 3 (standard + high quality)" if have == len(MODELS_HQ) else \
+            "standard model OK (high quality models come on first use)"
+        self.say("models", "ok", hq + ("" if sizes else " · sizes not compared (offline)"))
+
+    def _start(self):
+        if not WIN:
+            self.say("start", "ok", "only needed on Windows")
+            return
+        exe = Path(sys.executable)
+        pyw = exe.with_name("pythonw.exe") if exe.with_name("pythonw.exe").exists() else exe
+        script = Path(__file__).resolve()
+        lt = APP_DIR / "launcher.txt"
+        fixed = []
+        want = f"{pyw}\r\n{script}\r\n"
+        try:
+            cur = lt.read_bytes().decode("utf-16-le") if lt.is_file() else ""
+        except (OSError, UnicodeDecodeError):
+            cur = ""
+        if cur != want:
+            _write_launcher(pyw, script)
+            fixed.append("launcher")
+        desk = Path(os.environ.get("USERPROFILE", "")) / "Desktop" / f"{APP_NAME}.lnk"
+        try:
+            import ctypes.wintypes
+            buf = ctypes.create_unicode_buffer(260)
+            ctypes.windll.shell32.SHGetFolderPathW(None, 0x10, None, 0, buf)   # CSIDL_DESKTOPDIRECTORY
+            if buf.value:
+                desk = Path(buf.value) / f"{APP_NAME}.lnk"
+        except Exception:
+            pass
+        if not desk.is_file():
+            if _make_shortcuts(pyw, script, APP_DIR / "icon.ico"):
+                fixed.append("shortcuts")
+            else:
+                self.say("start", "warn", "could not create the shortcuts – “Run full setup” does it")
+                return
+        if fixed:
+            self.say("start", "fixed", "made again: " + ", ".join(fixed))
+        else:
+            self.say("start", "ok", "desktop shortcut and RawPrep.exe launcher OK")
+
+    def _settings(self):
+        s = QtCore.QSettings(ORG_NAME, SETTINGS_APP)
+        fixed = []
+        theme = s.value("theme", DEFAULT_THEME)
+        try:
+            custom = valid_base(json.loads(s.value("custom_colors", "") or "null"))
+        except (TypeError, ValueError):
+            custom = None
+            s.remove("custom_colors")
+            fixed.append("own colors")
+        if theme not in THEMES and not (theme == CUSTOM_THEME and custom):
+            s.setValue("theme", DEFAULT_THEME)
+            fixed.append("theme")
+        acc = str(s.value("accent", DEFAULT_ACCENT) or "")
+        if not re.match(r"^#[0-9a-fA-F]{6}$", acc):
+            s.setValue("accent", DEFAULT_ACCENT)
+            fixed.append("accent color")
+        try:
+            fmt = json.loads(s.value("format", "") or "null")
+        except (TypeError, ValueError):
+            fmt = None
+            fixed.append("format")
+        if fmt is not None and normalize_format(fmt) != fmt:
+            s.setValue("format", json.dumps(normalize_format(fmt)))
+            fixed.append("format")
+        try:
+            raw = s.value("update_result", "")
+            if raw:
+                json.loads(raw)
+        except (TypeError, ValueError):
+            s.remove("update_result")
+            fixed.append("update info")
+        s.sync()
+        if fixed:
+            self.say("settings", "fixed", "reset: " + ", ".join(sorted(set(fixed))))
+        else:
+            self.say("settings", "ok", "everything valid")
+
+    def _leftovers(self):
+        freed = 0
+        n = 0
+        tmp = Path(tempfile.gettempdir())
+        now = time.time()
+        for pat in ("rawprep_*", "movmaker_*"):
+            for d in tmp.glob(pat):
+                if not d.is_dir() or (self.session_dir and d.resolve() == self.session_dir.resolve()):
+                    continue
+                try:
+                    if now - d.stat().st_mtime < 6 * 3600:
+                        continue
+                except OSError:
+                    continue
+                freed += _dir_size(d)
+                shutil.rmtree(d, ignore_errors=True)
+                n += 1
+        for f in ("updater.py", "updater.json", "movmaker.log"):
+            p = APP_DIR / f
+            if p.is_file():
+                freed += p.stat().st_size
+                p.unlink(missing_ok=True)
+                n += 1
+        for p in APP_DIR.glob("*.new"):
+            freed += p.stat().st_size
+            p.unlink(missing_ok=True)
+            n += 1
+        ui = APP_DIR / "ui"
+        if ui.is_dir():
+            shutil.rmtree(ui, ignore_errors=True)     # style pictures, made again right away
+        if self.out_dir:
+            t = Path(self.out_dir) / ".rawprep_tmp"
+            if t.is_dir():
+                freed += _dir_size(t)
+                shutil.rmtree(t, ignore_errors=True)
+                n += 1
+        if LOG_PATH.is_file() and LOG_PATH.stat().st_size > 20 * 1024 * 1024:
+            try:
+                tail = LOG_PATH.read_bytes()[-2 * 1024 * 1024:]
+                LOG_PATH.write_bytes(tail)
+                n += 1
+            except OSError:
+                pass
+        if n:
+            self.say("leftovers", "fixed", f"removed {n} item(s) · {fmt_size(freed)} freed")
+        else:
+            self.say("leftovers", "ok", "nothing to clean up")
+
+
+def launch_full_setup(info=None):
+    """Downloads setup/RawPrep.exe of the newest version from GitHub (checksum), starts it with /repair
+    as soon as this app has closed. The caller closes the app right after."""
+    import hashlib
+    info = info or check_app_update()
+    base = info.get("base") or UPDATE_BASE
+    if not str(base).startswith(f"https://raw.githubusercontent.com/{UPDATE_REPO}/") and base != UPDATE_BASE:
+        base = UPDATE_BASE
+    data = fetch_bytes(base + "setup/RawPrep.exe", timeout=120)
+    if info.get("setup_sha256") and hashlib.sha256(data).hexdigest() != info["setup_sha256"]:
+        raise RuntimeError("The setup download doesn't match its checksum – try again in a few minutes.")
+    exe = Path(tempfile.gettempdir()) / "RawPrep-Setup.exe"
+    exe.write_bytes(data)
+    if not WIN:
+        return exe
+    cmd = (f"Wait-Process -Id {os.getpid()} -Timeout 90 -ErrorAction SilentlyContinue; "
+           f"Start-Process -FilePath '{exe}' -ArgumentList '/repair'")
+    subprocess.Popen(["powershell", "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", cmd],
+                     creationflags=CREATE_NO_WINDOW)
+    return exe
+
+
+class FullSetupThread(QtCore.QThread):
+    ok = Signal(str)
+    failed = Signal(str)
+
+    def run(self):
+        try:
+            self.ok.emit(str(launch_full_setup()))
+        except Exception as e:
+            self.failed.emit(str(e).strip() or e.__class__.__name__)

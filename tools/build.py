@@ -13,7 +13,7 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-PARTS = ["header", "core", "workers", "updates", "logo", "ui_base", "ui_dialogs", "ui_main"]
+PARTS = ["header", "core", "formats", "workers", "updates", "logo", "ui_base", "ui_dialogs", "ui_main"]
 APP_FILE = "tfrog_rawprep.pyw"
 # installed by "Update app" only if missing (never upgraded there - PyTorch stays the build that fits the GPU)
 PIP = ["numpy", "soundfile", "demucs", "PySide6"]

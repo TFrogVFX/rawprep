@@ -63,8 +63,8 @@ except Exception:
 # ----------------------------------------------------------------------------
 
 APP_NAME = "RawPrep"
-APP_VERSION = "3.0.0"
-APP_TAGLINE = "Raws → edit-ready MOVs  ·  pick the audio you need, or split dialogue, effects and music with AI"
+APP_VERSION = "3.1.0"
+APP_TAGLINE = "Raws → edit-ready videos  ·  pick the audio you need, or split dialogue, effects and music with AI"
 ORG_NAME = "tfrog"
 SETTINGS_APP = "RawPrep"
 OLD_SETTINGS_APPS = ("MOVMaker", "StemMOV")   # settings of the old names are copied over once
@@ -174,9 +174,40 @@ HELP = {
     "video": ("Video", "Copy keeps the picture 1:1 – fast, no quality loss. ProRes is smoother to edit in "
                        "Premiere / After Effects but the files are much larger. Copy falls back to ProRes "
                        "automatically if the video can't go into a MOV (e.g. VC-1)."),
-    "sr": ("Sample rate", "48 kHz is the video standard."),
+    "sr": ("Sample rate", "48 kHz is the video standard. 'Original' keeps the rate of the source track."),
     "ch": ("Output channels", "Stereo or mono. 'Original' keeps e.g. 5.1 – only without AI and with all "
                               "channels selected, otherwise stereo."),
+    "preset": ("Format", "What the files are for: editing (MOV), small files (MP4) or AMVerge. "
+                         "Everything can be changed in the Advanced tab."),
+    "container": ("Container", "MOV: Premiere / After Effects / Resolve. MP4: plays everywhere, small. "
+                               "MKV: takes every codec, subtitles and chapters."),
+    "vcodec": ("Video codec", "Copy keeps the picture 1:1 (fast, no loss). H.264 / H.265 make small files. "
+                              "ProRes / DNxHR are smooth to edit but big."),
+    "encoder": ("Encoder", "CPU: best quality per MB. NVIDIA GPU (NVENC): much faster, a bit bigger files. "
+                           "If the GPU encoder fails, RawPrep switches to the CPU by itself."),
+    "qmode": ("Quality or bitrate", "Quality (CRF) keeps the picture quality the same and lets the size follow. "
+                                    "Bitrate fixes the size per second."),
+    "crf": ("Quality (CRF)", "Lower = better and bigger. 16–18 looks like the source, 20–23 is small, "
+                             "28+ visibly worse."),
+    "bitrate": ("Bitrate", "Mbit/s on average. 1080p: 8–15 good, 20+ very good."),
+    "speed": ("Encoder speed", "Slower = a bit smaller at the same quality. Medium is a good balance."),
+    "depth": ("Bit depth", "10-bit avoids banding in gradients (skies, dark scenes). H.264 10-bit isn't "
+                           "supported everywhere – fine with H.265."),
+    "height": ("Size", "Scales the picture to this height (width follows). Only when re-encoding."),
+    "fps": ("Frame rate", "Changes the frame rate (frames are dropped or repeated). Only when re-encoding."),
+    "keyframes": ("Keyframes", "At scene cuts: a keyframe at every cut – AMVerge's keyframe detection then splits "
+                               "the video exactly at the scenes. Every second: easy scrubbing. Every frame: "
+                               "like ProRes, big."),
+    "deint": ("Deinterlace", "Interlaced sources (some DVDs / TV Blu-rays) are turned into full frames when "
+                             "re-encoding."),
+    "acodec": ("Audio codec", "PCM: uncompressed, best for editing. AAC: small. FLAC / ALAC: lossless and smaller "
+                              "than PCM. Opus: very small (MKV / MP4)."),
+    "abitrate": ("Audio bitrate", "256–320 kbps sounds like the source."),
+    "loudness": ("Loudness", "Brings every file to the same loudness (EBU R128). −14 LUFS like YouTube / Spotify. "
+                             "Not used for separate stem tracks."),
+    "chapters": ("Chapters", "Copies the chapters of the source (Blu-ray / MKV) into the file."),
+    "subs": ("Subtitles", "Copies the subtitle tracks of the source – MKV only."),
+    "wav": ("Extra WAV", "Saves the audio a second time as WAV next to the video (one file per track)."),
     "out": ("Output folder", "Where the MOV files are saved."),
     "out_pick": ("Choose folder", "Pick the output folder."),
     "out_open": ("Open", "Opens the output folder in Explorer."),
@@ -184,9 +215,11 @@ HELP = {
                              "{ch} channels, e.g. C · {stems} e.g. dialog-effect, orig. "
                              "Single rows can be renamed by double-clicking the OUTPUT column."),
     "skip": ("Skip existing", "Files that already exist in the output folder are not created again."),
+    "repair": ("Repair", "Checks the app file, the Python packages, FFmpeg, the AI models and the settings, "
+                         "fixes what it can and cleans up leftovers. Your files and settings stay."),
     "keep": ("Keep stems", "Saves all three stems as WAV (_stems folder). Exporting another combination later "
                            "then skips the AI. Needs about 1.5 GB per 25 minutes."),
-    "start": ("Start", "Creates a MOV for every row in the list."),
+    "start": ("Start", "Creates a file for every row in the list."),
     "cancel": ("Cancel", "Stops after the current step. Finished files are kept."),
     "prev_src": ("Preview source", "Which row the preview uses (same as selecting it in the list)."),
     "prev_track": ("Audio track", "The audio track of this row."),

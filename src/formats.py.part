@@ -1,0 +1,311 @@
+# ----------------------------------------------------------------------------
+# Output formats (container, video, audio) - Format card (presets) and the Advanced tab
+# ----------------------------------------------------------------------------
+
+CONTAINERS = [("mov", "MOV"), ("mp4", "MP4"), ("mkv", "MKV")]
+MUXER = {"mov": "mov", "mp4": "mp4", "mkv": "matroska"}
+VCODECS = [("copy", "Copy (no re-encode)"), ("h264", "H.264"), ("hevc", "H.265 (HEVC)"),
+           ("prores0", "ProRes 422 Proxy"), ("prores1", "ProRes 422 LT"), ("prores2", "ProRes 422"),
+           ("prores3", "ProRes 422 HQ"), ("dnxhr_lb", "DNxHR LB"), ("dnxhr_sq", "DNxHR SQ"),
+           ("dnxhr_hq", "DNxHR HQ"), ("dnxhr_hqx", "DNxHR HQX (10-bit)")]
+VCODEC_LABEL = dict(VCODECS)
+ACODECS = [("pcm16", "PCM 16-bit (WAV quality)"), ("pcm24", "PCM 24-bit"), ("aac", "AAC"), ("flac", "FLAC (lossless)"),
+           ("alac", "ALAC (Apple lossless)"), ("opus", "Opus")]
+ACODEC_SHORT = {"pcm16": "PCM 16-bit", "pcm24": "PCM 24-bit", "aac": "AAC", "flac": "FLAC", "alac": "ALAC",
+                "opus": "Opus"}
+_ALL_V = {k for k, _ in VCODECS}
+CONTAINER_V = {"mov": _ALL_V, "mp4": {"copy", "h264", "hevc"}, "mkv": _ALL_V}
+CONTAINER_A = {"mov": {"pcm16", "pcm24", "aac", "alac"}, "mp4": {"aac", "alac", "flac", "opus"},
+               "mkv": {"pcm16", "pcm24", "aac", "flac", "opus"}}
+COPY_IN = {"mov": COPY_OK, "mp4": {"h264", "hevc", "av1", "mpeg4"}, "mkv": None}   # None = anything
+SPEEDS = [("veryfast", "Very fast"), ("faster", "Faster"), ("fast", "Fast"), ("medium", "Medium"),
+          ("slow", "Slow (smaller)"), ("slower", "Slower")]
+NVENC_PRESET = {"veryfast": "p2", "faster": "p3", "fast": "p4", "medium": "p5", "slow": "p6", "slower": "p7"}
+HEIGHTS = [(0, "Original"), (2160, "2160p (4K)"), (1440, "1440p"), (1080, "1080p"), (720, "720p"), (576, "576p"),
+           (480, "480p")]
+FPS_LIST = [("", "Original"), ("24000/1001", "23.976"), ("24", "24"), ("25", "25"), ("30000/1001", "29.97"),
+            ("30", "30"), ("50", "50"), ("60000/1001", "59.94"), ("60", "60")]
+KEYFRAMES = [("auto", "Encoder default"), ("scene", "At scene cuts (AMVerge)"), ("1s", "Every second"),
+             ("intra", "Every frame")]
+LOUDNESS = [(0, "Off"), (-14, "−14 LUFS (YouTube, social)"), (-16, "−16 LUFS"), (-23, "−23 LUFS (broadcast)")]
+ABITRATES = [128, 160, 192, 256, 320]
+
+DEFAULT_FORMAT = dict(container="mov", vcodec="copy", encoder="cpu", qmode="crf", crf=18, bitrate=12.0,
+                      speed="medium", height=0, fps="", deint="auto", keyframes="auto", depth=8,
+                      acodec="pcm16", abitrate=256, samplerate=48000, channels=2, loudness=0,
+                      chapters=False, subs=False, wav=False)
+
+FORMAT_PRESETS = [
+    ("edit", "Editing · MOV · original video", {}),
+    ("prores_lt", "Editing · MOV · ProRes 422 LT", dict(vcodec="prores1")),
+    ("prores", "Editing · MOV · ProRes 422", dict(vcodec="prores2")),
+    ("prores_hq", "Editing · MOV · ProRes 422 HQ", dict(vcodec="prores3")),
+    ("mp4", "Small · MP4 · H.264", dict(container="mp4", vcodec="h264", crf=20, acodec="aac", abitrate=256)),
+    ("mp4_hevc", "Smaller · MP4 · H.265", dict(container="mp4", vcodec="hevc", crf=22, depth=10, acodec="aac",
+                                               abitrate=192)),
+    ("amverge", "AMVerge · MP4 · H.264, keyframes at scene cuts",
+     dict(container="mp4", vcodec="h264", crf=16, keyframes="scene", acodec="aac", abitrate=320)),
+]
+PRESET_HELP = {
+    "edit": "Picture copied 1:1 (no quality loss, fast), audio as PCM – the classic for Premiere / After Effects.",
+    "prores_lt": "Smooth to edit, big files (~ 40 GB per hour at 1080p).",
+    "prores": "Smooth to edit, bigger files (~ 60 GB per hour at 1080p).",
+    "prores_hq": "Highest ProRes quality, very big files (~ 90 GB per hour at 1080p).",
+    "mp4": "Small files for watching, sharing or keeping – H.264 plays everywhere.",
+    "mp4_hevc": "About half the size of H.264 at the same quality; slower to encode, heavier to edit.",
+    "amverge": "For AMVerge's keyframe scene detection: every scene cut becomes a keyframe, so AMVerge splits "
+               "the video at the real cuts (fast, no AI needed there).",
+    "custom": "Your own settings from the Advanced tab.",
+}
+CUSTOM_PRESET = "custom"
+
+
+def preset_format(key):
+    for k, _, over in FORMAT_PRESETS:
+        if k == key:
+            return dict(DEFAULT_FORMAT, **over)
+    return dict(DEFAULT_FORMAT)
+
+
+def normalize_format(f):
+    """Fills missing keys, fixes values that don't fit together (e.g. PCM in MP4)."""
+    out = dict(DEFAULT_FORMAT)
+    if isinstance(f, dict):
+        for k in out:
+            if k in f and f[k] is not None:
+                try:
+                    out[k] = type(DEFAULT_FORMAT[k])(f[k]) if not isinstance(DEFAULT_FORMAT[k], bool) \
+                        else (f[k] in (True, "true", "1", 1))
+                except (TypeError, ValueError):
+                    pass
+    if out["container"] not in MUXER:
+        out["container"] = "mov"
+    if out["vcodec"] not in CONTAINER_V[out["container"]]:
+        out["vcodec"] = "h264" if out["container"] == "mp4" else "copy"
+    if out["acodec"] not in CONTAINER_A[out["container"]]:
+        out["acodec"] = "aac" if out["container"] == "mp4" else "pcm16"
+    if out["encoder"] not in ("cpu", "nvenc"):
+        out["encoder"] = "cpu"
+    if out["vcodec"] not in ("h264", "hevc"):
+        out["encoder"] = "cpu"
+    if out["depth"] not in (8, 10):
+        out["depth"] = 8
+    if out["vcodec"] == "h264" and out["encoder"] == "nvenc":
+        out["depth"] = 8                  # NVENC has no 10-bit H.264
+    out["crf"] = max(0, min(51, int(out["crf"])))
+    out["bitrate"] = max(0.5, min(400.0, float(out["bitrate"])))
+    if out["speed"] not in dict(SPEEDS):
+        out["speed"] = "medium"
+    if out["keyframes"] not in dict(KEYFRAMES):
+        out["keyframes"] = "auto"
+    if out["deint"] not in ("auto", "off"):
+        out["deint"] = "auto"
+    if out["fps"] not in dict(FPS_LIST):
+        out["fps"] = ""
+    if out["height"] not in dict(HEIGHTS):
+        out["height"] = 0
+    if out["samplerate"] not in (0, 44100, 48000):
+        out["samplerate"] = 48000
+    if out["channels"] not in (0, 1, 2):
+        out["channels"] = 2
+    if out["loudness"] not in dict(LOUDNESS):
+        out["loudness"] = 0
+    if out["container"] != "mkv":
+        out["subs"] = False
+    return out
+
+
+def match_preset(f):
+    f = normalize_format(f)
+    for k, _, _ in FORMAT_PRESETS:
+        if normalize_format(preset_format(k)) == f:
+            return k
+    return CUSTOM_PRESET
+
+
+def fps_float(fr, default=24.0):
+    try:
+        if not fr:
+            return default
+        if "/" in str(fr):
+            a, b = str(fr).split("/", 1)
+            return float(a) / float(b) if float(b) else default
+        return float(fr)
+    except (TypeError, ValueError):
+        return default
+
+
+def is_reencode(f):
+    return f["vcodec"] != "copy"
+
+
+def format_summary(f):
+    f = normalize_format(f)
+    v = VCODEC_LABEL[f["vcodec"]].replace(" (no re-encode)", " video").replace(" (HEVC)", "")
+    if f["vcodec"] in ("h264", "hevc"):
+        q = f"CRF {f['crf']}" if f["qmode"] == "crf" else f"{f['bitrate']:g} Mbit/s"
+        v += f" {q}" + (" · NVIDIA" if f["encoder"] == "nvenc" else "") + (" · 10-bit" if f["depth"] == 10 else "")
+    if is_reencode(f) and f["height"]:
+        v += f" · {f['height']}p"
+    if is_reencode(f) and f["fps"]:
+        v += f" · {dict(FPS_LIST)[f['fps']]} fps"
+    if is_reencode(f) and f["keyframes"] != "auto" and f["vcodec"] in ("h264", "hevc"):
+        v += " · " + {"scene": "keyframes at cuts", "1s": "keyframe every second", "intra": "all keyframes"}[f["keyframes"]]
+    a = ACODEC_SHORT[f["acodec"]]
+    if f["acodec"] in ("aac", "opus"):
+        a += f" {f['abitrate']} kbps"
+    sr = {0: "orig. rate", 44100: "44.1 kHz", 48000: "48 kHz"}[f["samplerate"]]
+    ch = {0: "orig. channels", 1: "mono", 2: "stereo"}[f["channels"]]
+    extra = [x for x, on in (("chapters", f["chapters"]), ("subtitles", f["subs"]), ("+ WAV", f["wav"])) if on]
+    if f["loudness"]:
+        extra.insert(0, f"{f['loudness']} LUFS")
+    return f"{f['container'].upper()} · {v} · {a} · {sr} {ch}" + ("  ·  " + ", ".join(extra) if extra else "")
+
+
+def copy_possible(f, info):
+    ok = COPY_IN[f["container"]]
+    return ok is None or (info.get("vcodec") or "") in ok
+
+
+MAX_CUTS = 3200     # keeps the command line short enough for Windows (~ 9 characters per cut)
+
+
+def detect_scene_cuts(src, duration, on_progress=None, cancel_event=None, threshold=0.3):
+    """Times (s, source timeline) where the picture changes a lot - scene cuts. Decodes the whole video once
+    (small, so it's quick)."""
+    cuts = []
+
+    def line(text):
+        m = re.search(r"pts_time:\s*([0-9]+(?:\.[0-9]+)?)", text)
+        if m:
+            cuts.append(float(m.group(1)))
+    run_ffmpeg([*inp(src), "-map", "0:v:0", "-an", "-sn", "-dn",
+                "-vf", f"scale=320:-2,select='gt(scene,{threshold})',metadata=print", "-f", "null", "-"],
+               duration, on_progress, cancel_event, loglevel="info", on_line=line)
+    return sorted(set(round(c, 3) for c in cuts))
+
+
+def thin_cuts(cuts, limit=MAX_CUTS):
+    """Fewer cuts if there are too many: drops the ones closest to the one before."""
+    gap = 0.25
+    while len(cuts) > limit and gap < 30:
+        out, last = [], -1e9
+        for c in cuts:
+            if c - last >= gap:
+                out.append(c)
+                last = c
+        cuts = out
+        gap *= 1.6
+    return cuts[:limit]
+
+
+def video_args(f, info, encoder_ok=has_encoder, cuts=None):
+    """-> (ffmpeg args for the picture, note for the log). Copy that can't work falls back to a re-encode.
+    cuts: scene cut times on the output timeline - get a keyframe each (keyframes 'At scene cuts')."""
+    f = dict(f)
+    note = ""
+    if f["vcodec"] == "copy":
+        if copy_possible(f, info):
+            return ["-c:v", "copy"] + (["-tag:v", "hvc1"] if info.get("vcodec") == "hevc"
+                                       and f["container"] in ("mov", "mp4") else []), ""
+        alt = "prores2" if f["container"] == "mov" else "h264"
+        note = (f"{(info.get('vcodec') or '?').upper()} can't be copied into {f['container'].upper()} – "
+                f"using {VCODEC_LABEL[alt]}")
+        f["vcodec"] = alt
+        if alt == "h264":
+            f["crf"] = min(f["crf"], 18)
+    vc = f["vcodec"]
+    fps = fps_float(f["fps"] or info.get("fps"))
+    vf = []
+    if f["deint"] == "auto" and info.get("interlaced"):
+        vf.append("bwdif=mode=send_frame:deint=interlaced")
+    if f["height"] and int(info.get("height") or 0) != f["height"]:
+        vf.append(f"scale=-2:{f['height']}:flags=lanczos")
+    if f["fps"]:
+        vf.append(f"fps={f['fps']}")
+    args = []
+    if vf:
+        args += ["-vf", ",".join(vf)]
+    if not f["fps"] and info.get("fps"):
+        args += ["-r", info["fps"]]           # constant frame rate for editing programs
+    if vc.startswith("prores"):
+        return args + ["-c:v", "prores_ks", "-profile:v", vc[-1], "-pix_fmt", "yuv422p10le", "-vendor", "apl0"], note
+    if vc.startswith("dnxhr"):
+        return args + ["-c:v", "dnxhd", "-profile:v", vc, "-pix_fmt",
+                       "yuv422p10le" if vc == "dnxhr_hqx" else "yuv422p"], note
+    key = round(fps * 10)
+    one = max(1, round(fps))
+    nvenc = f["encoder"] == "nvenc" and encoder_ok(f"{vc}_nvenc")
+    if f["encoder"] == "nvenc" and not nvenc:
+        note = (note + " · " if note else "") + "NVIDIA encoder not available – using the CPU"
+    ten = f["depth"] == 10 and not (vc == "h264" and nvenc)
+    if nvenc:
+        args += ["-c:v", f"{vc}_nvenc", "-preset", NVENC_PRESET[f["speed"]]]
+        if f["qmode"] == "crf":
+            args += ["-rc", "vbr", "-cq", str(f["crf"]), "-b:v", "0"]
+        else:
+            br = f["bitrate"]
+            args += ["-rc", "vbr", "-b:v", f"{br:g}M", "-maxrate", f"{br * 1.5:g}M", "-bufsize", f"{br * 2:g}M"]
+        args += ["-pix_fmt", "p010le" if ten else "yuv420p"]
+        if vc == "hevc" and ten:
+            args += ["-profile:v", "main10"]
+        kf = f["keyframes"]
+        if kf == "scene":
+            args += ["-g", str(key), "-rc-lookahead", "20", "-no-scenecut", "0", "-forced-idr", "1"]
+            if cuts:
+                args += ["-force_key_frames", ",".join(f"{t:.3f}" for t in cuts)]
+        elif kf == "1s":
+            args += ["-g", str(one), "-no-scenecut", "1"]
+        elif kf == "intra":
+            args += ["-g", "1"]
+    else:
+        lib = "libx264" if vc == "h264" else "libx265"
+        args += ["-c:v", lib, "-preset", f["speed"]]
+        if f["qmode"] == "crf":
+            args += ["-crf", str(f["crf"])]
+        else:
+            br = f["bitrate"]
+            args += ["-b:v", f"{br:g}M", "-maxrate", f"{br * 1.5:g}M", "-bufsize", f"{br * 2:g}M"]
+        args += ["-pix_fmt", "yuv420p10le" if ten else "yuv420p"]
+        params = {"auto": [], "scene": [f"keyint={key}", "min-keyint=1", "scenecut=40"],
+                  "1s": [f"keyint={one}", f"min-keyint={one}", "scenecut=0"], "intra": ["keyint=1"]}[f["keyframes"]]
+        if lib == "libx265":
+            params = ["log-level=error"] + params
+            if f["keyframes"] == "scene":
+                params.append("open-gop=0")
+        if params:
+            args += [f"-{lib[3:]}-params", ":".join(params)]
+        if f["keyframes"] == "scene" and cuts:
+            args += ["-force_key_frames", ",".join(f"{t:.3f}" for t in cuts), "-forced-idr", "1"]
+    if vc == "hevc" and f["container"] in ("mov", "mp4"):
+        args += ["-tag:v", "hvc1"]            # so Apple / Premiere read it
+    return args, note
+
+
+def audio_codec_args(f):
+    ac = f["acodec"]
+    if ac == "pcm16":
+        return ["-c:a", "pcm_s16le"]
+    if ac == "pcm24":
+        return ["-c:a", "pcm_s24le"]
+    if ac == "aac":
+        return ["-c:a", "aac", "-b:a", f"{int(f['abitrate'])}k"]
+    if ac == "flac":
+        return ["-c:a", "flac"]
+    if ac == "alac":
+        return ["-c:a", "alac"]
+    if ac == "opus":
+        return ["-c:a", "libopus", "-b:a", f"{int(f['abitrate'])}k"]
+    return ["-c:a", "pcm_s16le"]
+
+
+def loudness_filter(f):
+    return f"loudnorm=I={int(f['loudness'])}:TP=-1.5:LRA=11" if f.get("loudness") else ""
+
+
+def out_samplerate(f, track_sr):
+    if f["acodec"] == "opus":
+        return 48000                          # Opus only knows 48 kHz
+    return f["samplerate"] or int(track_sr or 48000)
+
+

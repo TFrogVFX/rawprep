@@ -322,6 +322,163 @@ def color_icon(col, size=16):
     return QtGui.QIcon(pm)
 
 
+class RepairDialog(QtWidgets.QDialog):
+    """Settings -> Repair: runs RepairThread, shows every check with its result."""
+
+    def __init__(self, main, parent=None):
+        super().__init__(parent or main)
+        self.main = main
+        self.setWindowTitle(f"{APP_NAME} – Repair")
+        self.setModal(True)
+        self.resize(720, 480)
+        lay = QtWidgets.QVBoxLayout(self)
+        lay.setContentsMargins(24, 20, 24, 18)
+        lay.setSpacing(10)
+        hd = QtWidgets.QHBoxLayout()
+        hd.setSpacing(10)
+        logo = LogoMark(30)
+        logo.set_colors(main.c)
+        hd.addWidget(logo)
+        hd.addWidget(label("Repair", "h2"))
+        hd.addStretch(1)
+        lay.addLayout(hd)
+        intro = label("RawPrep checks its own file, the Python packages, FFmpeg, the AI models, shortcuts and "
+                      "settings, fixes what it can and cleans up leftovers. Your videos, exports and settings stay.",
+                      "hint")
+        intro.setWordWrap(True)
+        lay.addWidget(intro)
+        self.tree = QtWidgets.QTreeWidget()
+        self.tree.setHeaderLabels(["CHECK", "RESULT"])
+        self.tree.setRootIsDecorated(False)
+        self.tree.setColumnWidth(0, 190)
+        self.tree.setWordWrap(True)
+        self.tree.setTextElideMode(Qt.TextElideMode.ElideNone)
+        self.items = {}
+        for key, text in REPAIR_CHECKS:
+            it = QtWidgets.QTreeWidgetItem([text, "waiting"])
+            it.setIcon(0, make_icon("dot", main.c["border_hi"], 12))
+            it.setForeground(1, QtGui.QBrush(QtGui.QColor(main.c["muted"])))
+            self.tree.addTopLevelItem(it)
+            self.items[key] = it
+        lay.addWidget(self.tree, 1)
+        self.pb = QtWidgets.QProgressBar()
+        self.pb.setRange(0, 0)
+        self.pb.setTextVisible(False)
+        lay.addWidget(self.pb)
+        self.lbl = label("Checking …", "hint")
+        self.lbl.setWordWrap(True)
+        lay.addWidget(self.lbl)
+        bot = QtWidgets.QHBoxLayout()
+        self.btn_setup = tip(QtWidgets.QPushButton("Run full setup …"), "Run full setup",
+                             "Downloads the newest setup from GitHub and runs it: Python environment, PyTorch for "
+                             "your graphics card, packages, FFmpeg, model and shortcuts are checked and put in again "
+                             "where needed. Settings, models and exports stay.")
+        self.btn_setup.setObjectName("chip")
+        self.btn_setup.clicked.connect(self._full_setup)
+        bot.addWidget(self.btn_setup)
+        bot.addStretch(1)
+        self.btn_restart = QtWidgets.QPushButton("Restart RawPrep")
+        self.btn_restart.setObjectName("accent")
+        self.btn_restart.clicked.connect(self._restart)
+        self.btn_restart.hide()
+        bot.addWidget(self.btn_restart)
+        self.btn_close = QtWidgets.QPushButton("Close")
+        self.btn_close.setObjectName("primary")
+        self.btn_close.setMinimumWidth(110)
+        self.btn_close.clicked.connect(self.accept)
+        bot.addWidget(self.btn_close)
+        lay.addLayout(bot)
+        self.res = None
+        self.th = RepairThread(main.session_dir, main.ed_out.text().strip() if main.worker is None else "", self)
+        self.th.item.connect(self._on_item)
+        self.th.done.connect(self._on_done)
+        QtCore.QTimer.singleShot(150, self.th.start)
+
+    def _on_item(self, key, state, text):
+        it = self.items.get(key)
+        if it is None:
+            return
+        c = self.main.c
+        col = {"run": c["warn"], "ok": c["accent_text"], "fixed": c["accent_text"], "warn": c["warn"],
+               "err": c["err"]}.get(state, c["muted"])
+        mark = {"ok": "✓  ", "fixed": "✓  fixed – ", "warn": "!  ", "err": "✗  "}.get(state, "")
+        it.setText(1, mark + text)
+        it.setToolTip(1, text)
+        it.setIcon(0, make_icon("dot", col, 12))
+        it.setForeground(1, QtGui.QBrush(QtGui.QColor(col if state != "ok" else c["text"])))
+
+    def _on_done(self, res):
+        self.res = res
+        self.pb.setRange(0, 1)
+        self.pb.setValue(1)
+        n_fix, n_bad = res.get("fixed", 0), res.get("problems", 0)
+        if res.get("setup"):
+            txt = ("Some things can only be fixed by the full setup – click “Run full setup …”. It loads the newest "
+                   "setup from GitHub and puts in again what is missing (PyTorch for your graphics card, packages, "
+                   "FFmpeg, shortcuts).")
+            state = "warn"
+            self.btn_setup.setObjectName("accent")
+            repolish(self.btn_setup)
+        elif n_fix:
+            txt = f"Done – {n_fix} thing{'s' if n_fix != 1 else ''} fixed."
+            state = "ok"
+        elif n_bad:
+            txt = "Done – see the notes above."
+            state = "warn"
+        else:
+            txt = "Everything is fine."
+            state = "ok"
+        if res.get("restart"):
+            txt += " Restart RawPrep to use the repaired app file."
+            self.btn_restart.show()
+        self.lbl.setText(txt)
+        set_state(self.lbl, state)
+        self.main.apply_theme(self.main.theme, self.main.accent, save=False)   # style pictures again
+
+    def _full_setup(self):
+        if self.main.worker is not None:
+            QtWidgets.QMessageBox.information(self, APP_NAME, "Please wait until the export is finished.")
+            return
+        q = QtWidgets.QMessageBox.question(
+            self, APP_NAME, "RawPrep closes, loads the newest setup from GitHub and runs it.\n\n"
+                            "It keeps your settings, AI models and the Python environment and only puts in again "
+                            "what is missing or broken (PyTorch for your graphics card, packages, FFmpeg, shortcuts)."
+                            "\n\nContinue?")
+        if q != QtWidgets.QMessageBox.StandardButton.Yes:
+            return
+        self.btn_setup.setEnabled(False)
+        self.lbl.setText("Downloading the setup …")
+        set_state(self.lbl, "")
+        th = FullSetupThread(self)
+        th.ok.connect(self._setup_started)
+        th.failed.connect(lambda msg: (self.btn_setup.setEnabled(True), self.lbl.setText("Setup download failed: " + msg),
+                                       set_state(self.lbl, "error")))
+        self._setup_th = th
+        th.start()
+
+    def _setup_started(self, path):
+        self.lbl.setText("The setup starts as soon as RawPrep has closed …")
+        self.accept()
+        QtCore.QTimer.singleShot(200, self.main.close)
+
+    def _restart(self):
+        self.main._restart_path = str(Path(__file__).resolve())
+        self.accept()
+        QtCore.QTimer.singleShot(200, self.main.close)
+
+    def done(self, r):
+        if self.th.isRunning():
+            if QtWidgets.QMessageBox.question(self, APP_NAME, "The repair is still running. Close anyway?") \
+                    != QtWidgets.QMessageBox.StandardButton.Yes:
+                return
+            self.th.wait(3000)
+        super().done(r)
+
+    def showEvent(self, e):
+        super().showEvent(e)
+        set_dark_titlebar(self, self.main.c["dark"])
+
+
 class SettingsDialog(QtWidgets.QDialog):
     def __init__(self, main, page=0):
         super().__init__(main)
@@ -563,6 +720,19 @@ class SettingsDialog(QtWidgets.QDialog):
         lay = QtWidgets.QVBoxLayout(w)
         lay.setContentsMargins(2, 14, 2, 2)
         lay.setSpacing(12)
+        lay.addWidget(section("Repair"))
+        rr = QtWidgets.QHBoxLayout()
+        rt = label("Something doesn't work? Repair checks the app, the packages, FFmpeg, the AI models, shortcuts and "
+                   "settings and fixes them.", "hint")
+        rt.setWordWrap(True)
+        rr.addWidget(rt, 1)
+        b = tip(QtWidgets.QPushButton("Repair …"), "repair")
+        b.setObjectName("accent")
+        b.setCursor(Qt.CursorShape.PointingHandCursor)
+        b.clicked.connect(self._repair)
+        rr.addWidget(b, 0, Qt.AlignmentFlag.AlignTop)
+        lay.addLayout(rr)
+        lay.addSpacing(6)
         lay.addWidget(section("Help"))
         self.cb_tips = QtWidgets.QCheckBox("Show help when hovering over buttons and options")
         tip(self.cb_tips, "Hover help", "Short explanations like this one. Turn off once you know the app.")
@@ -602,6 +772,12 @@ class SettingsDialog(QtWidgets.QDialog):
         lay.addStretch(1)
         return w
 
+    def _repair(self):
+        if self.main.worker is not None:
+            QtWidgets.QMessageBox.information(self, APP_NAME, "Please wait until the export is finished.")
+            return
+        RepairDialog(self.main, self).exec()
+
     def _app_auto(self, on):
         self.main.settings.setValue("auto_app_update", "true" if on else "false")
         if on:
@@ -628,6 +804,11 @@ class SettingsDialog(QtWidgets.QDialog):
         b.setCursor(Qt.CursorShape.PointingHandCursor)
         b.clicked.connect(lambda: (self.accept(), self.main._check_app_update(manual=True)))
         arow.addWidget(b)
+        rb = tip(QtWidgets.QPushButton("Repair …"), "repair")
+        rb.setObjectName("chip")
+        rb.setCursor(Qt.CursorShape.PointingHandCursor)
+        rb.clicked.connect(self._repair)
+        arow.addWidget(rb)
         lay.addLayout(arow)
         lay.addSpacing(6)
         head = QtWidgets.QHBoxLayout()

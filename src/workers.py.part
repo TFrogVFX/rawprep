@@ -113,13 +113,16 @@ class Worker(QtCore.QThread):
         self.log(f"▶ {job['name']}  [{audio_label(info['audio'][a])}]"
                  + (f"  · Channels: {chdesc}" if chdesc else ""))
 
+        fmt = o["fmt"]
         if passthrough:
             self.sig_status.emit(row, "Exporting …", "run")
-            out_ch = o["channels"] or (None if job["all_ch"] else 2)
+            out_ch = fmt["channels"] or (None if job["all_ch"] else 2)
             title = f"Original ({chdesc})" if chdesc else "Original"
+            af = join_filters(align_filter(info["audio"][a], info["vstart"]), afilter, loudness_filter(fmt))
             self.mux(job, [], [title], out_path, lang, audio_map=f"0:a:{a}", base=0.0,
-                     audio_filter=join_filters(align_filter(info["audio"][a], info["vstart"]), afilter),
-                     out_channels=out_ch)
+                     audio_filter=af, out_channels=out_ch)
+            if fmt["wav"]:
+                self.write_wavs(job, [], [title], out_path, audio_map=f"0:a:{a}", audio_filter=af, out_channels=out_ch)
             return "ok"
 
         paths = self.get_stems(job, stems, workdir, afilter, chdesc)
@@ -135,8 +138,15 @@ class Worker(QtCore.QThread):
             audio_inputs = [mix_wavs([paths[s] for s in stems], workdir / "mix.wav", self.log)]
             titles = [" + ".join(STEM_LABEL[s] for s in stems)]
 
-        self.sig_status.emit(row, "Exporting MOV …", "run")
-        self.mux(job, audio_inputs, titles, out_path, lang, base=0.85, out_channels=o["channels"] or 2)
+        self.sig_status.emit(row, f"Exporting {fmt['container'].upper()} …", "run")
+        loud = loudness_filter(fmt) if len(audio_inputs) == 1 else ""
+        if fmt["loudness"] and len(audio_inputs) > 1:
+            self.log("  Loudness: not used for separate tracks (each stem keeps its level)")
+        self.mux(job, audio_inputs, titles, out_path, lang, base=0.85, out_channels=fmt["channels"] or 2,
+                 audio_filter=loud or None)
+        if fmt["wav"]:
+            self.write_wavs(job, audio_inputs, titles, out_path, audio_filter=loud or None,
+                            out_channels=fmt["channels"] or 2)
         return "ok"
 
     def get_stems(self, job, needed, workdir, afilter=None, chdesc=""):
@@ -208,29 +218,55 @@ class Worker(QtCore.QThread):
             for k in range(len(audio_inputs)):
                 args += ["-map", f"{k + 1}:a:0"]
 
-        vm, note = video_mode_for(o["video"], info)
+        fmt = o["fmt"]
+        cuts = None
+        if fmt["keyframes"] == "scene" and (fmt["vcodec"] in ("h264", "hevc")
+                                            or (fmt["vcodec"] == "copy" and not copy_possible(fmt, info))):
+            self.sig_status.emit(job["row"], "Finding scene cuts …", "run")
+            span = (1 - base) * 0.3
+            found = detect_scene_cuts(src, info["duration"], lambda f: self.prog(base + span * f), self.cancel_event)
+            half = 0.5 / fps_float(info.get("fps"))     # a keyframe goes on the first frame at / after the time
+            cuts = thin_cuts([round(c - info["vstart"] - half, 3) for c in found if c - info["vstart"] > 0.1])
+            self.log(f"  Scene cuts: {len(found)} found" + (f", {len(cuts)} used" if len(cuts) != len(found) else "")
+                     + " – each gets a keyframe")
+            base += span
+            self.sig_status.emit(job["row"], f"Exporting {fmt['container'].upper()} …", "run")
+        vargs, note = video_args(fmt, info, cuts=cuts)
         if note:
             self.log(f"  {note}")
-        if vm == "copy":
-            args += ["-c:v", "copy"]
-        else:
-            args += ["-c:v", "prores_ks", "-profile:v", vm[-1], "-pix_fmt", "yuv422p10le", "-vendor", "apl0"]
-            if info.get("fps"):
-                args += ["-r", info["fps"]]
-
+        nvenc = any(str(x).endswith("_nvenc") for x in vargs)
+        vpos = len(args)
+        args += vargs
+        track_sr = info["audio"][job["audio"]]["sr"]
         if audio_filter:
             args += ["-af", audio_filter]
-        args += ["-c:a", "pcm_s16le", "-ar", o["samplerate"]]
+        args += audio_codec_args(fmt) + ["-ar", out_samplerate(fmt, track_sr)]
         if out_channels:
             args += ["-ac", out_channels]
         for k, t in enumerate(titles):
-            # MOV stores track names as handler_name
-            args += [f"-metadata:s:a:{k}", f"handler_name={t}", f"-metadata:s:a:{k}", f"language={lang}"]
-
-        tmp_out = out_path.with_name(out_path.stem + ".part.mov")
-        args += ["-map_metadata", "-1", "-map_chapters", "-1", "-movflags", "+faststart", "-f", "mov", tmp_out]
+            # MOV stores track names as handler_name, MKV / MP4 as title
+            args += [f"-metadata:s:a:{k}", f"handler_name={t}", f"-metadata:s:a:{k}", f"title={t}",
+                     f"-metadata:s:a:{k}", f"language={lang}"]
+        if fmt["subs"] and fmt["container"] == "mkv":
+            args += ["-map", "0:s?", "-c:s", "copy"]
+        ext = fmt["container"]
+        tmp_out = out_path.with_name(out_path.stem + ".part." + ext)
+        args += ["-map_metadata", "-1", "-map_chapters", "0" if fmt["chapters"] else "-1"]
+        if ext in ("mov", "mp4"):
+            args += ["-movflags", "+faststart"]
+        args += ["-f", MUXER[ext], tmp_out]
         try:
-            run_ffmpeg(args, info["duration"], lambda f: self.prog(base + (1 - base) * f), self.cancel_event)
+            try:
+                run_ffmpeg(args, info["duration"], lambda f: self.prog(base + (1 - base) * f), self.cancel_event)
+            except Cancelled:
+                raise
+            except Exception as e:
+                if not nvenc:
+                    raise
+                self.log(f"  NVIDIA encoder failed ({str(e).splitlines()[0][:120]}) – trying again on the CPU")
+                cpu = dict(fmt, encoder="cpu")
+                args = args[:vpos] + video_args(cpu, info, cuts=cuts)[0] + args[vpos + len(vargs):]
+                run_ffmpeg(args, info["duration"], lambda f: self.prog(base + (1 - base) * f), self.cancel_event)
             os.replace(tmp_out, out_path)
         finally:
             if tmp_out.exists():
@@ -238,6 +274,29 @@ class Worker(QtCore.QThread):
                     tmp_out.unlink()
                 except OSError:
                     pass
+
+    def write_wavs(self, job, audio_inputs, titles, out_path, audio_map=None, audio_filter=None, out_channels=2):
+        """Audio as WAV file(s) next to the video (Advanced -> Extras)."""
+        fmt = self.opts["fmt"]
+        info = job["info"]
+        sr = out_samplerate(dict(fmt, acodec="pcm16"), info["audio"][job["audio"]]["sr"])
+        codec = "pcm_s24le" if fmt["acodec"] == "pcm24" else "pcm_s16le"
+        sources = [("map", audio_map)] if audio_map else [("file", p) for p in audio_inputs]
+        for k, (kind, val) in enumerate(sources):
+            name = out_path.stem + (f"_{safe_filename(titles[k])}" if len(sources) > 1 else "") + ".wav"
+            dst = out_path.with_name(name)
+            if kind == "map":
+                args = [*inp(job["src"]), "-map", val]
+            else:
+                args = ["-i", val, "-map", "0:a:0"]
+            if audio_filter:
+                args += ["-af", audio_filter]
+            args += ["-vn", "-c:a", codec, "-ar", sr]
+            if out_channels:
+                args += ["-ac", out_channels]
+            args += ["-rf64", "auto", dst]
+            run_ffmpeg(args, info["duration"], None, self.cancel_event)
+            self.log(f"  + {dst.name}")
 
 
 # ----------------------------------------------------------------------------
