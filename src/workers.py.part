@@ -92,10 +92,10 @@ class Worker(QtCore.QThread):
         self.sig_done.emit(ok, skipped, failed, cancelled)
 
     def process(self, job, workdir):
+        """One file: every audio track of job['tracks'] (original or AI stems of a source track + channels)."""
         o = self.opts
         row = job["row"]
         info = job["info"]
-        a = job["audio"]
         out_path = Path(o["out_dir"]) / job["out_name"]
 
         if out_path.exists() and o["skip_existing"]:
@@ -104,73 +104,72 @@ class Worker(QtCore.QThread):
 
         out_path.parent.mkdir(parents=True, exist_ok=True)
         workdir.mkdir(parents=True, exist_ok=True)
-        stems = o["stems"]
-        lang = info["audio"][a]["lang"]
-        passthrough = (not o["ai"]) or ((not o["separate_tracks"]) and set(stems) == ALL_STEMS)
-        afilter = None if job["all_ch"] else pan_filter(job["ch_names"], job["channels"])
-        chdesc = "" if job["all_ch"] else ch_tag(job["ch_names"], job["channels"])
-
-        self.log(f"▶ {job['name']}  [{audio_label(info['audio'][a])}]"
-                 + (f"  · Channels: {chdesc}" if chdesc else ""))
-
         fmt = o["fmt"]
         loud = loudness_filter(fmt)
+        self.log(f"▶ {job['name']}  ·  {len(job['tracks'])} audio track(s)")
+
+        # AI: one separation per source track + channel choice, shared by all tracks that use it
+        groups = {}
+        for t in job["tracks"]:
+            if t["content"] != "orig":
+                g = groups.setdefault((t["audio"], tuple(t["channels"])), {"t": t, "stems": set()})
+                g["stems"] |= set(t["content"].split("+"))
+        stems_of = {}
+        n = len(groups)
+        for k, (gkey, g) in enumerate(groups.items()):
+            t = g["t"]
+            sub = dict(job, audio=t["audio"], ch_names=t["ch_names"], channels=t["channels"], all_ch=t["all_ch"])
+            afilter = None if t["all_ch"] else pan_filter(t["ch_names"], t["channels"])
+            chdesc = "" if t["all_ch"] else ch_tag(t["ch_names"], t["channels"])
+            if n > 1:
+                self.log(f"  AI {k + 1}/{n}: track #{t['audio'] + 1}" + (f" · channels {chdesc}" if chdesc else ""))
+            stems_of[gkey] = self.get_stems(sub, [x for x, _ in STEMS if x in g["stems"]], workdir, afilter, chdesc,
+                                            lo=0.85 * k / n, hi=0.85 * (k + 1) / n)
+        # several AI tracks of one separation (e.g. the 3 stems) are meant to be mixed -> they keep their levels
+        ai_count = {}
+        for t in job["tracks"]:
+            if t["content"] != "orig":
+                key = (t["audio"], tuple(t["channels"]))
+                ai_count[key] = ai_count.get(key, 0) + 1
+        if loud and any(c > 1 for c in ai_count.values()):
+            self.log("  Loudness: not used for AI tracks of the same source (they keep their levels for mixing)")
+        langs = {info["audio"][t["audio"]]["lang"] for t in job["tracks"]}
+
         tracks = []
-        if passthrough:
-            self.sig_status.emit(row, "Exporting …", "run")
-            out_ch = fmt["channels"] or (None if job["all_ch"] else 2)
-            title = f"Original ({chdesc})" if chdesc else "Original"
-            af = join_filters(align_filter(info["audio"][a], info["vstart"]), afilter, loud)
-            tracks.append({"src": "map", "val": f"0:a:{a}", "filter": af, "title": title, "lang": lang, "ch": out_ch})
-            base = 0.0
-        else:
-            paths = self.get_stems(job, stems, workdir, afilter, chdesc)
-            if o["separate_tracks"]:
-                inputs = [(paths[s_], STEM_LABEL[s_]) for s_ in stems]
-            elif len(stems) == 1:
-                inputs = [(paths[stems[0]], STEM_LABEL[stems[0]])]
+        for k, t in enumerate(job["tracks"]):
+            a = info["audio"][t["audio"]]
+            chdesc = "" if t["all_ch"] else ch_tag(t["ch_names"], t["channels"])
+            parts = t["content"].split("+")
+            name = "Original" if t["content"] == "orig" else " + ".join(STEM_LABEL[x] for x, _ in STEMS if x in parts)
+            twin = sum(1 for x in info["audio"] if x["lang"] == a["lang"]) > 1
+            src_name = f" – {a['title']}" if a.get("title") else (f" #{t['audio'] + 1}" if twin and len(
+                {x["audio"] for x in job["tracks"] if info["audio"][x["audio"]]["lang"] == a["lang"]}) > 1 else "")
+            title = ((f"{LANG_NAMES.get(a['lang'], a['lang'])} · " if len(langs) > 1 else "") + name
+                     + (f" ({chdesc})" if chdesc else "") + src_name)
+            if t["content"] == "orig":
+                pan = None if t["all_ch"] else pan_filter(t["ch_names"], t["channels"])
+                ch = fmt["channels"] or (None if t["all_ch"] else 2)
+                tracks.append({"src": "map", "val": f"0:a:{t['audio']}", "title": title, "lang": a["lang"], "ch": ch,
+                               "filter": join_filters(align_filter(a, info["vstart"]), pan, loud)})
             else:
-                self.sig_status.emit(row, "Mixing …", "run")
-                inputs = [(mix_wavs([paths[s_] for s_ in stems], workdir / "mix.wav", self.log),
-                           " + ".join(STEM_LABEL[s_] for s_ in stems))]
-            one = len(inputs) == 1
-            if loud and not one:
-                self.log("  Loudness: not used for separate stem tracks (each stem keeps its level)")
-            for path, title in inputs:
-                tracks.append({"src": "file", "val": path, "filter": loud if one else None, "title": title,
-                               "lang": lang, "ch": fmt["channels"] or 2})
-            base = 0.85
-        tracks += self.extra_tracks(job, loud)
+                key = (t["audio"], tuple(t["channels"]))
+                paths = stems_of[key]
+                want = [x for x, _ in STEMS if x in parts]
+                if len(want) == 1:
+                    wav = paths[want[0]]
+                else:
+                    self.sig_status.emit(row, "Mixing …", "run")
+                    wav = mix_wavs([paths[x] for x in want], workdir / f"mix_{k}.wav", self.log)
+                tracks.append({"src": "file", "val": wav, "title": title, "lang": a["lang"],
+                               "ch": fmt["channels"] or 2, "filter": loud if ai_count[key] == 1 else None})
+            self.log(f"  {track_num(k)} {title}  [#{t['audio'] + 1} {audio_label(a)}]")
         self.sig_status.emit(row, f"Exporting {fmt['container'].upper()} …", "run")
-        self.mux(job, tracks, out_path, base=base)
+        self.mux(job, tracks, out_path, base=0.85 if groups else 0.0)
         if fmt["wav"]:
             self.write_wavs(job, tracks, out_path)
         return "ok"
 
-    def extra_tracks(self, job, loud):
-        """More audio tracks (other languages of the source) - as they are, or with the same channels as the
-        main track when they have the same layout."""
-        o = self.opts
-        info = job["info"]
-        fmt = o["fmt"]
-        out = []
-        for x in job.get("extras") or []:
-            if x == job["audio"] or not (0 <= x < len(info["audio"])):
-                continue
-            t = info["audio"][x]
-            pan, desc = None, ""
-            if o.get("extra_same_ch", True) and not job["all_ch"] and list(t["names"]) == list(job["ch_names"]):
-                pan = pan_filter(t["names"], job["channels"])
-                desc = ch_tag(t["names"], job["channels"])
-            name = LANG_NAMES.get(t["lang"], t["lang"])
-            title = name + (f" ({desc})" if desc else "") + (f" – {t['title']}" if t.get("title") else "")
-            ch = fmt["channels"] or (2 if pan else None)
-            out.append({"src": "map", "val": f"0:a:{x}", "title": title, "lang": t["lang"], "ch": ch,
-                        "filter": join_filters(align_filter(t, info["vstart"]), pan, loud)})
-            self.log(f"  + audio track {x + 1}: {name}" + (f" · channels {desc}" if desc else "") + f" [{audio_label(t)}]")
-        return out
-
-    def get_stems(self, job, needed, workdir, afilter=None, chdesc=""):
+    def get_stems(self, job, needed, workdir, afilter=None, chdesc="", lo=0.0, hi=0.85):
         o = self.opts
         row = job["row"]
         info = job["info"]
@@ -182,7 +181,7 @@ class Worker(QtCore.QThread):
         cached = {s: cache / f"{s}.wav" for s in ("dialog", "effect", "music")}
         if all(cached[s].is_file() for s in needed):
             self.log("  Stems from cache (_stems)")
-            self.prog(0.85, force=True)
+            self.prog(hi, force=True)
             return cached
 
         self.sig_status.emit(row, "Loading model …", "run")
@@ -195,7 +194,7 @@ class Worker(QtCore.QThread):
         chan_args = (["-af", join_filters(align, afilter)] if afilter else ["-af", align, "-ac", "2"])
         run_ffmpeg([*inp(src), "-map", f"0:a:{a}", "-vn", *chan_args, "-ar", sr,
                     "-c:a", "pcm_f32le", "-rf64", "auto", src_wav],
-                   info["duration"], lambda f: self.prog(0.05 * f), self.cancel_event)
+                   info["duration"], lambda f: self.prog(lo + (hi - lo) * 0.06 * f), self.cancel_event)
 
         self.sig_status.emit(row, "Separating stems (AI) …", "run")
         target = cache if o["keep_stems"] else workdir
@@ -204,7 +203,7 @@ class Worker(QtCore.QThread):
         parts = {s: target / f"{s}.part.wav" for s in to_write}
         t0 = time.monotonic()
         try:
-            self.separator.separate_file(src_wav, parts, lambda f: self.prog(0.05 + 0.78 * f), self.cancel_event)
+            self.separator.separate_file(src_wav, parts, lambda f: self.prog(lo + (hi - lo) * (0.06 + 0.94 * f)), self.cancel_event)
         except BaseException:
             for p in parts.values():
                 p.unlink(missing_ok=True)
@@ -217,7 +216,7 @@ class Worker(QtCore.QThread):
             os.replace(p, final)
             paths[s] = final
         self.log(f"  Separation: {fmt_time(time.monotonic() - t0)}")
-        self.prog(0.85, force=True)
+        self.prog(hi, force=True)
         return paths
 
     def mux(self, job, tracks, out_path, base=0.85):
@@ -256,7 +255,7 @@ class Worker(QtCore.QThread):
         nvenc = any(str(x).endswith("_nvenc") for x in vargs)
         vpos = len(args)
         args += vargs
-        track_sr = info["audio"][job["audio"]]["sr"]
+        track_sr = info["audio"][job["tracks"][0]["audio"]]["sr"]
         args += audio_codec_args(fmt) + ["-ar", out_samplerate(fmt, track_sr)]
         for k, t in enumerate(tracks):
             if t.get("filter"):
@@ -298,7 +297,7 @@ class Worker(QtCore.QThread):
         """The audio tracks as WAV files next to the video (Advanced -> Extras)."""
         fmt = self.opts["fmt"]
         info = job["info"]
-        sr = out_samplerate(dict(fmt, acodec="pcm16"), info["audio"][job["audio"]]["sr"])
+        sr = out_samplerate(dict(fmt, acodec="pcm16"), info["audio"][job["tracks"][0]["audio"]]["sr"])
         codec = "pcm_s24le" if fmt["acodec"] == "pcm24" else "pcm_s16le"
         used = set()
         for t in tracks:

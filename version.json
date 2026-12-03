@@ -1,8 +1,8 @@
 {
-  "version": "3.2.0",
+  "version": "3.3.0",
   "file": "tfrog_rawprep.pyw",
-  "sha256": "2b3c371756860d627ef3bc4d410bc7d1d0a2ea98daa37dae36f309a551a019bb",
-  "notes": "3.2.0: More audio - other languages of a Blu-ray / video as extra audio tracks in the same file (for the whole list or per row)",
+  "sha256": "adb39d7ff31b3824d67b75aa1b6bd90aa399ed4187b783b46a9a476dcead60da",
+  "notes": "3.3.0: audio tracks per file - several tracks, each with its own source track, channels and original or AI (e.g. AI version + original in one MOV); quick setups; Use for all files",
   "pip": [
     "numpy",
     "soundfile",
@@ -12,5 +12,5 @@
   "extra": [
     "icon.ico"
   ],
-  "setup_sha256": "d9caa1a31c160c70ab8f7853299cc06d475a917a68d6e6a72e6fc9d07ea02616"
+  "setup_sha256": "834e8693955d3a0054aca2da4631666b9324b95758b15e4ac0874410a36b7950"
 }

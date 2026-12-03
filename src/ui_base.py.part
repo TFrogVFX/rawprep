@@ -151,6 +151,19 @@ QToolTip {{ background: {c['panel2']}; color: {c['text']}; border: 1px solid {c[
 QFrame#card {{ background: {c['panel']}; border: 1px solid {c['border']}; border-radius: 14px; }}
 QFrame#card QWidget#cardInner, QScrollArea#side, QScrollArea#side > QWidget > QWidget {{ background: transparent; }}
 QFrame#statusbar {{ background: {c['panel']}; border: 1px solid {c['border']}; border-radius: 12px; }}
+QFrame#subpanel {{ background: {c['field']}; border: 1px solid {c['border']}; border-radius: 12px; }}
+QFrame#trackrow {{ background: {c['panel']}; border: 1px solid {c['border']}; border-radius: 9px; }}
+QFrame#trackrow:hover {{ border-color: {c['border_hi']}; }}
+QLabel#tracknum {{ color: {c['accent_text']}; font-size: 15px; font-weight: 700; }}
+QPushButton#rowbtn {{ background: transparent; border: none; color: {c['muted']}; padding: 2px 6px; min-width: 14px;
+    font-size: 13px; }}
+QPushButton#rowbtn:hover {{ color: {c['text']}; }}
+QPushButton#rowbtn:disabled {{ color: {c['border_hi']}; }}
+QPushButton#tile {{ background: {c['field']}; border: 1px solid {c['border']}; border-radius: 10px; padding: 8px 6px;
+    color: {c['muted']}; font-weight: 600; font-size: 12px; }}
+QPushButton#tile:hover {{ border-color: {c['border_hi']}; color: {c['text']}; }}
+QPushButton#tile:checked {{ background: {c['accent_soft']}; border-color: {c['accent']}; color: {c['accent_text']}; }}
+QPushButton#tile:disabled {{ color: {c['border_hi']}; }}
 QFrame#vline {{ background: {c['border']}; min-width: 1px; max-width: 1px; margin: 4px 2px; }}
 QFrame#hline {{ background: {c['border']}; min-height: 1px; max-height: 1px; }}
 QLabel {{ background: transparent; }}
@@ -992,3 +1005,229 @@ class ChannelChips(QtWidgets.QWidget):
             b.setEnabled(not locked)
 
 
+
+
+# ----------------------------------------------------------------------------
+# UI: audio tracks of one file (editor under the list)
+# ----------------------------------------------------------------------------
+
+CIRCLED = "①②③④⑤⑥⑦⑧⑨⑩⑪⑫⑬⑭⑮⑯⑰⑱⑲⑳"
+
+
+def track_num(i):
+    return CIRCLED[i] if 0 <= i < len(CIRCLED) else f"{i + 1}."
+
+
+class TrackRow(QtWidgets.QFrame):
+    changed = Signal()
+    remove = Signal(object)
+    up = Signal(object)
+    focused = Signal(object)
+
+    def __init__(self, info, track, parent=None):
+        super().__init__(parent)
+        self.setObjectName("trackrow")
+        self.info = info
+        self._busy = True
+        lay = QtWidgets.QHBoxLayout(self)
+        lay.setContentsMargins(8, 3, 4, 3)
+        lay.setSpacing(6)
+        self.num = label("", "tracknum")
+        self.num.setFixedWidth(20)
+        lay.addWidget(self.num)
+        self.src = tip(QtWidgets.QComboBox(), "track_src")
+        self.src.setObjectName("cell")
+        for a in info["audio"]:
+            self.src.addItem(f"#{a['a'] + 1} · {LANG_NAMES.get(a['lang'], a['lang'])} · {audio_label(a).split(' · ', 2)[-1]}",
+                             a["a"])
+        self.src.setFixedWidth(262)
+        lay.addWidget(self.src)
+        self.chips = ChannelChips()
+        tip(self.chips, "track_ch")
+        lay.addWidget(self.chips, 1)
+        self.content = tip(QtWidgets.QComboBox(), "track_content")
+        self.content.setObjectName("cell")
+        for k, text in CONTENTS:
+            self.content.addItem(text, k)
+            self.content.setItemData(self.content.count() - 1, CONTENT_TIP[k], Qt.ItemDataRole.ToolTipRole)
+        self.content.setFixedWidth(190)
+        lay.addWidget(self.content)
+        self.btn_up = tip(QtWidgets.QPushButton("↑"), "Move up", "Puts this track one place earlier in the file.")
+        self.btn_del = tip(QtWidgets.QPushButton("✕"), "Remove track", "")
+        for b in (self.btn_up, self.btn_del):
+            b.setObjectName("rowbtn")
+            b.setCursor(Qt.CursorShape.PointingHandCursor)
+            sp = b.sizePolicy()
+            sp.setRetainSizeWhenHidden(True)      # rows stay aligned
+            b.setSizePolicy(sp)
+            lay.addWidget(b)
+        self.btn_up.clicked.connect(lambda: self.up.emit(self))
+        self.btn_del.clicked.connect(lambda: self.remove.emit(self))
+        self.set_track(track)
+        self.src.currentIndexChanged.connect(self._src_changed)
+        self.chips.changed.connect(self._changed)
+        self.content.currentIndexChanged.connect(self._changed)
+        for w in (self.src, self.content):
+            w.installEventFilter(self)
+        self._busy = False
+
+    def eventFilter(self, obj, ev):
+        if ev.type() == QtCore.QEvent.Type.FocusIn:
+            self.focused.emit(self)
+        return False
+
+    def mousePressEvent(self, e):
+        self.focused.emit(self)
+        super().mousePressEvent(e)
+
+    def set_track(self, t):
+        self._busy = True
+        a = max(0, min(int(t.get("a", 0)), len(self.info["audio"]) - 1))
+        self.src.setCurrentIndex(a)
+        self.chips.set_channels(self.info["audio"][a]["names"])
+        if t.get("ch"):
+            self.chips.set_selected_names(set(t["ch"]))
+        i = self.content.findData(t.get("content", "orig"))
+        self.content.setCurrentIndex(max(0, i))
+        self._busy = False
+
+    def track(self):
+        names = self.chips.names
+        sel = self.chips.selected_names()
+        return {"a": int(self.src.currentData()), "ch": None if len(sel) == len(names) else
+                [n for n in names if n in sel], "content": self.content.currentData()}
+
+    def _src_changed(self, _i):
+        if self._busy:
+            return
+        self._busy = True
+        self.chips.set_channels(self.info["audio"][int(self.src.currentData())]["names"])
+        self._busy = False
+        self.changed.emit()
+
+    def _changed(self, *_):
+        if not self._busy:
+            self.changed.emit()
+
+    def set_locked(self, locked):
+        for w in (self.src, self.content, self.btn_up, self.btn_del):
+            w.setEnabled(not locked)
+        self.chips.set_locked(locked)
+
+
+class TrackEditor(QtWidgets.QFrame):
+    """The output audio tracks of the selected file: source track + channels + original / AI each."""
+    changed = Signal()
+    use_all = Signal()
+    focused = Signal(int)
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setObjectName("subpanel")
+        self.info = None
+        self.rows = []
+        self._locked = False
+        v = QtWidgets.QVBoxLayout(self)
+        v.setContentsMargins(12, 9, 10, 10)
+        v.setSpacing(6)
+        h = QtWidgets.QHBoxLayout()
+        h.setSpacing(8)
+        h.addWidget(tip(section("Audio tracks"), "tracks"))
+        self.lbl_name = label("", "muted")
+        self.lbl_name.setSizePolicy(QtWidgets.QSizePolicy.Policy.Ignored, QtWidgets.QSizePolicy.Policy.Preferred)
+        h.addWidget(self.lbl_name, 1)
+        self.btn_add = tip(QtWidgets.QPushButton("+ Add track"), "track_add")
+        self.btn_all = tip(QtWidgets.QPushButton("Use for all files"), "track_all")
+        for b in (self.btn_add, self.btn_all):
+            b.setObjectName("chip")
+            b.setCursor(Qt.CursorShape.PointingHandCursor)
+            h.addWidget(b)
+        v.addLayout(h)
+        self.box = QtWidgets.QVBoxLayout()
+        self.box.setSpacing(4)
+        v.addLayout(self.box)
+        self.lbl_empty = label("Select a file in the list to set up its audio tracks.", "hint")
+        v.addWidget(self.lbl_empty)
+        self.btn_add.clicked.connect(self._add)
+        self.btn_all.clicked.connect(self.use_all.emit)
+        self._sync()
+
+    def set_tracks(self, info, tracks, name=""):
+        self.info = info
+        for r in self.rows:
+            r.hide()
+            r.setParent(None)
+            r.deleteLater()
+        self.rows = []
+        if info is not None:
+            for t in tracks:
+                self._make_row(t)
+        self.lbl_name.setText(name)
+        self._sync()
+
+    def _make_row(self, t):
+        r = TrackRow(self.info, t)
+        r.changed.connect(self.changed.emit)
+        r.remove.connect(self._remove)
+        r.up.connect(self._up)
+        r.focused.connect(lambda row: self.focused.emit(self.rows.index(row)) if row in self.rows else None)
+        r.set_locked(self._locked)
+        self.rows.append(r)
+        self.box.addWidget(r)
+        return r
+
+    def tracks(self):
+        return [r.track() for r in self.rows]
+
+    def _add(self):
+        if self.info is None:
+            return
+        last = self.rows[-1].track() if self.rows else {"a": 0, "ch": None, "content": "orig"}
+        used = {(r.track()["a"], r.track()["content"]) for r in self.rows}
+        t = dict(last, ch=None, content="orig")
+        if (t["a"], "orig") in used:      # original of this track is there -> next audio track of the source
+            for a in self.info["audio"]:
+                if (a["a"], "orig") not in used:
+                    t["a"] = a["a"]
+                    break
+        self._make_row(t)
+        self._sync()
+        self.changed.emit()
+
+    def _remove(self, row):
+        if len(self.rows) <= 1 or row not in self.rows:
+            return
+        self.rows.remove(row)
+        row.hide()
+        row.setParent(None)
+        row.deleteLater()
+        self._sync()
+        self.changed.emit()
+
+    def _up(self, row):
+        i = self.rows.index(row) if row in self.rows else 0
+        if i <= 0:
+            return
+        self.rows[i - 1], self.rows[i] = self.rows[i], self.rows[i - 1]
+        for r in self.rows:
+            self.box.removeWidget(r)
+        for r in self.rows:
+            self.box.addWidget(r)
+        self._sync()
+        self.changed.emit()
+
+    def _sync(self):
+        has = self.info is not None
+        for i, r in enumerate(self.rows):
+            r.num.setText(track_num(i))
+            r.btn_up.setVisible(i > 0)
+            r.btn_del.setVisible(len(self.rows) > 1)
+        self.lbl_empty.setVisible(not has)
+        self.btn_add.setEnabled(has and not self._locked)
+        self.btn_all.setEnabled(has and not self._locked)
+
+    def set_locked(self, locked):
+        self._locked = locked
+        for r in self.rows:
+            r.set_locked(locked)
+        self._sync()

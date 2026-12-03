@@ -63,7 +63,7 @@ except Exception:
 # ----------------------------------------------------------------------------
 
 APP_NAME = "RawPrep"
-APP_VERSION = "3.2.0"
+APP_VERSION = "3.3.0"
 APP_TAGLINE = "Raws → edit-ready videos  ·  pick the audio you need, or split dialogue, effects and music with AI"
 ORG_NAME = "tfrog"
 SETTINGS_APP = "RawPrep"
@@ -95,6 +95,26 @@ SHORT_TITLE = 60.0   # Blu-ray titles shorter than this (menus, logos, trailers)
 # order of the model outputs (as in ZFTurbo's inference.py)
 STEM_INDEX = {"music": 0, "effect": 1, "dialog": 2}
 STEMS = [("dialog", "Dialogue"), ("effect", "Effects"), ("music", "Music")]
+# what an output audio track contains: the original sound, or a mix of AI stems
+CONTENTS = [("orig", "Original sound"), ("dialog+effect", "AI · No music"), ("dialog", "AI · Dialogue"),
+            ("effect", "AI · Effects"), ("music", "AI · Music"), ("effect+music", "AI · No dialogue"),
+            ("dialog+music", "AI · Dialogue + music")]
+CONTENT_TIP = {"orig": "The sound of the source track (with the channels you picked).",
+               "dialog+effect": "Dialogue + effects – the music is removed by the AI.",
+               "dialog": "Only the voices.", "effect": "Only sound effects, ambience, foley.",
+               "music": "Only score and songs.", "effect+music": "Effects + music – the voices are removed.",
+               "dialog+music": "Voices + music – the effects are removed."}
+CONTENT_SHORT = {"orig": "Original", "dialog+effect": "No music", "dialog": "Dialogue", "effect": "Effects",
+                 "music": "Music", "effect+music": "No dialogue", "dialog+music": "Dialogue + music"}
+# quick setups (Audio card): ('base', content) = the file's first track with its channels, ('full', ...) = all channels
+QUICK_SETUPS = [("orig", "Original", [("base", "orig")]),
+                ("nomusic", "No music", [("base", "dialog+effect")]),
+                ("dialog", "Dialogue only", [("base", "dialog")]),
+                ("nomusic_orig", "No music + Original", [("base", "dialog+effect"), ("full", "orig")]),
+                ("stems", "Stems (3 tracks)", [("base", "dialog"), ("base", "effect"), ("base", "music")]),
+                ("stems_orig", "Stems + Original", [("base", "dialog"), ("base", "effect"), ("base", "music"),
+                                                    ("full", "orig")])]
+DEFAULT_TEMPLATE = [{"a": 0, "lang": "jpn", "ch": None, "content": "dialog+effect"}]
 STEM_LABEL = dict(STEMS)
 ALL_STEMS = {"dialog", "effect", "music"}
 
@@ -154,7 +174,7 @@ HELP = {
                                             "to all other rows (matched by language)."),
     "remove": ("Remove", "Removes the selected rows from the list (Del)."),
     "clear": ("Clear list", "Removes everything from the list."),
-    "tree": ("Sources", "One row per file or Blu-ray title. Pick the audio track and the channels per row. "
+    "tree": ("Sources", "One row per file or Blu-ray title. Select a row to set up its audio tracks under the list. "
                         "Double-click the OUTPUT name to rename it."),
     "ai": ("Use AI separation", "Splits the audio into dialogue, effects and music. "
                                 "Without it, the selected channels are just mixed – very fast."),
@@ -215,15 +235,19 @@ HELP = {
                              "{ch} channels, e.g. C · {stems} e.g. dialog-effect, orig. "
                              "Single rows can be renamed by double-clicking the OUTPUT column."),
     "skip": ("Skip existing", "Files that already exist in the output folder are not created again."),
-    "extra": ("More audio", "Puts more audio tracks into each file, e.g. the German and English dub next to the "
-                            "Japanese track: pick languages or “All other languages”. They come after the main "
-                            "track (with its AI / channel settings), as they are on the source. Per row: click the "
-                            "MORE AUDIO cell."),
-    "extra_col": ("More audio", "Other audio tracks of this source that also go into the file. Click to choose "
-                                "for this row."),
-    "extra_same_ch": ("Same channels", "If the main track uses only some channels (e.g. just C for the dialogue) and "
-                                       "another language track has the same layout, it gets the same channels. "
-                                       "Otherwise the other languages are taken complete."),
+    "tracks": ("Audio tracks", "The audio tracks of the selected file, in this order. Each track: which audio of the "
+                               "source, which channels, and the original sound or an AI version. Premiere shows "
+                               "every track separately."),
+    "track_src": ("Source audio", "Which audio track of the source this track is made from (language, format)."),
+    "track_ch": ("Channels", "Click channels off / on – e.g. only C (center, usually the dialogue)."),
+    "track_content": ("Content", "Original sound, or what the AI keeps: no music, only dialogue, only effects …"),
+    "track_add": ("Add track", "One more audio track for this file – e.g. the original next to the AI version, or "
+                               "another language."),
+    "track_all": ("Use for all files", "Gives every file in the list these tracks (matched by language and track "
+                                       "number) – and new files you add later."),
+    "quick": ("Quick setup", "Sets the audio tracks of every file in the list (keeps each file's chosen source "
+                             "track and channels). Fine-tune per file under the list."),
+    "audio_col": ("Audio tracks", "The audio tracks this file gets. Select the row to change them under the list."),
     "repair": ("Repair", "Checks the app file, the Python packages, FFmpeg, the AI models and the settings, "
                          "fixes what it can and cleans up leftovers. Your files and settings stay."),
     "keep": ("Keep stems", "Saves all three stems as WAV (_stems folder). Exporting another combination later "

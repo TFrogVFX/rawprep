@@ -7,9 +7,10 @@ Windows app that turns your raws – videos and Blu-ray folders – into edit-re
 *Formerly MOV Maker / StemMOV – installing RawPrep takes over an existing install (Python environment, AI models and settings stay).*
 
 - Videos (MKV, MP4, M2TS, TS, …), whole folders, or Blu-ray folders (BDMV) with a title picker: the main movie is ticked, menus, logos and duplicate playlists are hidden
-- Per row: pick the audio track and click channels off / on, rename the output with a double-click
-- **More audio:** other languages of the source as extra tracks in the same file (e.g. Japanese + German + English) – pick languages for the whole list, or per row in the *MORE AUDIO* column; optionally with the same channels as the main track
-- AI separation (MVSEP CDX23 / Demucs 4): dialogue, effects, music – as one track or as separate tracks, standard or high quality (3 models)
+- **Audio tracks per file:** as many tracks as you like, each made of one audio track of the source, the channels you want and the original sound or an AI version – e.g. ① Japanese, only C, AI no music ② Japanese original ③ German original. Premiere shows each one separately.
+- **Quick setup** for all files (Original, No music, Dialogue only, No music + Original, Stems, Stems + Original) and **Use for all files** to copy one file's tracks to the whole list (matched by language)
+- Rename the output with a double-click
+- AI separation (MVSEP CDX23 / Demucs 4): dialogue, effects, music – standard or high quality (3 models); one separation per source track serves all its AI tracks
 - Preview before you export: timeline of thumbnails, short clips of the channels or the AI result, A/B against the original while it plays, solo single channels
 - Format presets: **Editing** (MOV, picture copied 1:1 or ProRes), **Small** (MP4 H.264), **Smaller** (MP4 H.265), **AMVerge** (MP4 H.264 with a keyframe at every scene cut)
 - **Advanced** tab: MOV / MP4 / MKV, copy, H.264, H.265, ProRes, DNxHR, CPU or NVIDIA encoder, quality / bitrate, size, frame rate, keyframes, 8 / 10-bit, PCM / AAC / FLAC / ALAC / Opus, sample rate, channels, loudness (LUFS), chapters, subtitles, extra WAV
